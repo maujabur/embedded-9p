@@ -138,6 +138,15 @@ typedef struct e9p_node {
  * clunk: called exactly once for every fid whose open succeeded, when that
  *        fid is clunked, removed or discarded by a session reset. Never fails.
  *
+ * truncate: optional, appended to the structure in 2026-12 (a provider written
+ *        before it existed gets NULL). Called for a Twstat whose only live
+ *        fields are length (and optionally atime/mtime): this is what the
+ *        Linux client sends for open(O_TRUNC) and truncate(2); it never sends
+ *        Topen with OTRUNC for them. The core has already checked that the
+ *        node is a file with the "other" write bit. Return 0 or -E9P_E_x.
+ *        With NULL the core accepts length 0 as a no-op and refuses other
+ *        lengths ("wstat prohibited").
+ *
  * A NULL read or write on a node that is opened for it yields "Function not
  * implemented". */
 typedef struct e9p_provider {
@@ -150,6 +159,7 @@ typedef struct e9p_provider {
                      const uint8_t *buf, uint32_t count);
     int32_t (*open)(void *ctx, const e9p_node *n, uint8_t mode);
     void (*clunk)(void *ctx, const e9p_node *n);
+    int32_t (*truncate)(void *ctx, const e9p_node *n, uint64_t length);
 } e9p_provider;
 
 /* ---- Session --------------------------------------------------------- */

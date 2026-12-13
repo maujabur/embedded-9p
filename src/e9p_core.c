@@ -596,8 +596,8 @@ static e9p_result h_stat(rq *q)
     return put_reply(q);
 }
 
-/* The only wstat accepted is the all-"don't touch" one. v9fs sends exactly
- * that for fsync(2) (v9fs_file_fsync -> v9fs_blank_wstat). */
+/* The all-"don't touch" wstat: v9fs sends exactly that for fsync(2)
+ * (v9fs_file_fsync -> v9fs_blank_wstat). */
 static int wstat_is_blank(const e9p_stat *t)
 {
     return t->type == 0xFFFFu && t->dev == 0xFFFFFFFFu &&
@@ -608,16 +608,44 @@ static int wstat_is_blank(const e9p_stat *t)
            t->uid.len == 0 && t->gid.len == 0 && t->muid.len == 0;
 }
 
+/* v9fs sends open(O_TRUNC) and truncate(2) as a wstat whose only live field
+ * is length; the VFS adds mtime (and atime) to it. Times alone are NOT
+ * accepted: nothing here stores them. */
+static int wstat_is_truncate(const e9p_stat *t)
+{
+    e9p_stat c = *t;
+    if (c.length == 0xFFFFFFFFFFFFFFFFull)
+        return 0;
+    c.length = 0xFFFFFFFFFFFFFFFFull;
+    c.atime = c.mtime = 0xFFFFFFFFu;
+    return wstat_is_blank(&c);
+}
 static e9p_result h_wstat(rq *q)
 {
-    if (fid_find(q->s, q->m->u.wstat.fid) == NULL)
+    e9p_session *s = q->s;
+    const e9p_stat *t = &q->m->u.wstat.stat;
+    e9p_fid *f = fid_find(s, q->m->u.wstat.fid);
+    if (f == NULL)
         return put_err(q, E9P_E_BADFID);
-    if (!wstat_is_blank(&q->m->u.wstat.stat))
+    if (wstat_is_truncate(t)) {
+        const e9p_node *n = node_at(s, f->node);
+        if (node_is_dir(s, f->node))
+            return put_err(q, E9P_E_WSTAT);
+        if (!perm_ok(n, 02u))
+            return put_err(q, E9P_E_ACCES);
+        if (s->prov->truncate) {
+            int32_t rc = s->prov->truncate(s->ctx, n, t->length);
+            if (rc < 0)
+                return put_err(q, (int)rc);
+        } else if (t->length != 0) {
+            return put_err(q, E9P_E_WSTAT);
+        }
+    } else if (!wstat_is_blank(t)) {
         return put_err(q, E9P_E_WSTAT);
+    }
     reply_begin(q, E9P_RWSTAT);
     return put_reply(q);
 }
-
 /* ---- Entry point ----------------------------------------------------- */
 
 e9p_result e9p_session_handle(e9p_session *s, const uint8_t *rx, size_t rx_len,

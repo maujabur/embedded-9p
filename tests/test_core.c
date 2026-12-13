@@ -76,6 +76,9 @@ typedef struct {
     int overrun;     /* make read return count+1 */
     int reads, writes;
     uint32_t last_app_id;
+    int truncs;
+    uint64_t trunc_len;
+    int trunc_rc;    /* returned by truncate */
 } pctx;
 
 static int32_t p_read(void *c, const e9p_node *n, uint64_t off, uint8_t *buf,
@@ -139,8 +142,18 @@ static void p_clunk(void *c, const e9p_node *n)
     ((pctx *)c)->clunks++;
 }
 
-static const e9p_provider prov = {tree, N_COUNT, "e9p", p_read, p_write, p_open,
-                                  p_clunk};
+static int32_t p_trunc(void *c, const e9p_node *n, uint64_t len)
+{
+    pctx *p = c;
+    (void)n;
+    if (p->trunc_rc < 0)
+        return p->trunc_rc;
+    p->truncs++;
+    p->trunc_len = len;
+    return 0;
+}
+static e9p_provider prov = {tree, N_COUNT, "e9p", p_read, p_write, p_open,
+                            p_clunk, p_trunc};
 
 /* ---- Harness --------------------------------------------------------- */
 
@@ -843,10 +856,63 @@ static void test_stat_wstat(void)
     m.u.wstat.stat.name = e9p_str_from_cstr("x");
     rpc(&m);
     CHECK(is_err("wstat prohibited"));
+    /* Truncation as sent by v9fs for open(O_TRUNC): only length is live,
+     * usually with mtime. Regression for the first real Linux mount, where
+     * "echo 1 > led" failed with EPERM. */
     m.u.wstat.stat = blank;
-    m.u.wstat.stat.length = 0; /* truncate */
+    m.u.wstat.stat.length = 0;
+    pc.truncs = 0;
+    rpc(&m);
+    CHECK(is_type(E9P_RWSTAT) && pc.truncs == 1 && pc.trunc_len == 0);
+    m.u.wstat.stat.mtime = 1234; /* VFS adds mtime */
+    m.u.wstat.stat.atime = 5678;
+    rpc(&m);
+    CHECK(is_type(E9P_RWSTAT) && pc.truncs == 2);
+    m.u.wstat.stat.length = 7;
+    rpc(&m);
+    CHECK(is_type(E9P_RWSTAT) && pc.trunc_len == 7);
+    m.u.wstat.stat.length = 0;
+    pc.trunc_rc = -E9P_E_NOSPC; /* provider veto is reported, nothing changes */
+    rpc(&m);
+    CHECK(is_err("No space left on device") && pc.truncs == 3);
+    pc.trunc_rc = 0;
+    m.u.wstat.stat = blank; /* times alone are not a truncation */
+    m.u.wstat.stat.mtime = 1234;
     rpc(&m);
     CHECK(is_err("wstat prohibited"));
+    m.u.wstat.stat = blank; /* length together with another change */
+    m.u.wstat.stat.length = 0;
+    m.u.wstat.stat.mode = 0600;
+    rpc(&m);
+    CHECK(is_err("wstat prohibited") && pc.truncs == 3);
+    m.u.wstat.stat = blank; /* length together with a rename */
+    m.u.wstat.stat.length = 0;
+    m.u.wstat.stat.name = e9p_str_from_cstr("x");
+    rpc(&m);
+    CHECK(is_err("wstat prohibited") && pc.truncs == 3);
+    /* Read-only node and directory: refused before the provider is asked. */
+    CHECK(do_walk(0, 2, "version") == E9P_DONE);
+    m.u.wstat.fid = 2;
+    m.u.wstat.stat = blank;
+    m.u.wstat.stat.length = 0;
+    rpc(&m);
+    CHECK(is_err("permission denied") && pc.truncs == 3);
+    m.u.wstat.fid = 0; /* root directory */
+    rpc(&m);
+    CHECK(is_err("wstat prohibited") && pc.truncs == 3);
+    m.u.wstat.fid = 1;
+    /* Provider without a truncate hook: length 0 is a no-op, others refused. */
+    prov.truncate = NULL;
+    fresh();
+    CHECK(do_walk(0, 1, "gpio/led") == E9P_DONE);
+    m.u.wstat.stat = blank;
+    m.u.wstat.stat.length = 0;
+    rpc(&m);
+    CHECK(is_type(E9P_RWSTAT));
+    m.u.wstat.stat.length = 3;
+    rpc(&m);
+    CHECK(is_err("wstat prohibited"));
+    prov.truncate = p_trunc;
     m.u.wstat.fid = 99;
     m.u.wstat.stat = blank;
     rpc(&m);
