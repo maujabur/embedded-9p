@@ -1,0 +1,39 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  host:
+    name: host tests (${{ matrix.cc }}, sanitizers)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - run: make CC=${{ matrix.cc }} SAN=1 test
+
+  host32:
+    name: host tests (32-bit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: make CC=gcc CFLAGS="-O2 -g -m32" test
+
+  cortex-m:
+    name: cross-compile (Cortex-M, freestanding)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - name: build codec for Cortex-M0+ and M4
+        run: |
+          for cpu in cortex-m0plus cortex-m4; do
+            arm-none-eabi-gcc -mcpu=$cpu -mthumb -Os -std=c99 -pedantic \
+              -Wall -Wextra -Wconversion -Werror -ffreestanding \
+              -Iinclude -c src/e9p_codec.c -o /tmp/$cpu.o
+            arm-none-eabi-size /tmp/$cpu.o
+          done
