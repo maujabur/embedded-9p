@@ -56,5 +56,10 @@ This command is a **target acceptance test**, not a claim that current repositor
 See the project issues for protocol groundwork, Linux interoperability, ESP32 port and reliability validation.
 
 ## Status
+**Early implementation.** The portable 9P2000 wire codec exists with host tests (golden bytes, malformed frames, fuzzing). There is still no protocol state machine, no TCP server, no Linux mount test and no hardware validation.
 
-**Specification/bootstrap only.** No server implementation, compatibility test, or hardware validation has been completed yet.
+```sh
+make test SAN=1    # build and run host tests with ASan + UBSan
+```
+
+Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey of existing implementations](docs/survey.md), [public interfaces](docs/interfaces.md), [memory estimate](docs/memory.md).
