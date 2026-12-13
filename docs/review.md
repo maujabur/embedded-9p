@@ -108,3 +108,31 @@ independent implementation (the v9fs kernel client in #2, or the plan9port
   extension fields; do we want it later for non-Linux clients?
 - **Name rules.** Where do we reject `/`, `.` and `..` in walk names?
   Proposed: the state machine, not the codec (codec only forbids NUL).
+
+## Status after coordinator decisions (005, 2026-12-13)
+
+| Item | Outcome |
+|---|---|
+| License | MIT adopted (`LICENSE`, SPDX headers). |
+| Dialect | 9P2000 only; evolution policy in interfaces.md section 4. |
+| C1 deferred reply | `E9P_PENDING` and `max_pending` reserved; lifecycle designed in interfaces.md section 3; not implemented. |
+| C2 Tversion reset | Implemented and tested (provider `clunk` runs for open fids). |
+| C3 newest-wins | **Withdrawn.** Replaced by configurable admission policies and keepalive analysis in [transport.md](transport.md). Default proposal is to keep the existing session. |
+| C4 fid budget | Default 32, configurable; `e9p_session_fids_peak()` added for measurement. Still a hypothesis until a real mount is observed. |
+| C5 OTRUNC | Implemented: accepted as a no-op on writable files. |
+| C6 directory cursor | Implemented and tested (rewind, chained offsets, no split entries). |
+| C7 length 0 | Implemented (`length = 0`); `cat`/`tail` behavior still **[unverified]**, needs #2. |
+| C8 early mount test | Pending: waiting for the transport (Primo 002). |
+| C9 independent vectors | Pending. The new session tests are also derived from the spec and kernel source by the same author. |
+| Open name rules | Decided by 005: names are validated by the state machine and provider; `..` is handled per spec (see semantics.md). |
+
+Findings from the second pass over the specification and kernel:
+
+- **Fsync.** v9fs `fsync` sends a Twstat with every field "don't touch". The
+  core accepts exactly that and refuses any real wstat.
+- **Version later than ours.** A client proposing `9P2001` must be answered
+  `9P2000` (version(9P)). The first draft answered `unknown`; fixed.
+- **Search permission.** walk(9P) requires search permission per element.
+  Implemented against the `other` execute bit.
+- **Error strings.** The Linux client maps only the strings in its table to
+  errno values; the core uses those strings exclusively.

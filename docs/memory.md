@@ -1,56 +1,84 @@
-# Memory estimate
+# Memory
 
-Measured numbers are marked **M**; everything else is an **estimate** to be
-replaced by measurements on the ESP-IDF port (issue #3). No PSRAM is needed.
+Measured values are marked **M** (tool and command given). Everything else is
+an **estimate** or a **hypothesis** and says so. The ESP32-S3 (Xtensa LX7)
+compiler was not available here; ARM Cortex-M numbers are used as a proxy for
+a 32-bit target and are not Xtensa numbers. No PSRAM is needed by the core.
 
-## Measured (host, 2026-12-13)
+## Code size (flash), `-Os`
 
-| Item | Value | How |
+| Object | Cortex-M0+ | Cortex-M4 | x86-64 |
+|---|---|---|---|
+| `e9p_codec.o` text | 2977 B **M** | 3029 B **M** | 4889 B **M** |
+| `e9p_core.o` text | 3358 B **M** | 3394 B **M** | 5331 B **M** (+208 B data, relocations) |
+| total | about 6.3 KB **M** | about 6.4 KB **M** | about 10.2 KB **M** |
+
+`data` and `bss` are 0 on ARM: no global mutable state. Commands:
+`arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -ffreestanding -c` and
+`arm-none-eabi-size`; `make size` for the host build.
+
+## Structure sizes (bytes)
+
+| Type | 32-bit ARM **M** | x86-64 **M** |
 |---|---|---|
-| Codec code, Cortex-M0+ `-Os` | 2942 bytes text, 0 data, 0 bss **M** | `arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -Os` |
-| Codec code, Cortex-M4 `-Os` | 2994 bytes text **M** | same, `-mcpu=cortex-m4` |
-| Codec code, x86-64 `-Os` | 4838 bytes **M** | `make size` |
-| `sizeof(e9p_msg)`, 32-bit ARM | 272 bytes **M** | `nm -S` on a probe object |
-| `sizeof(e9p_stat)`, 32-bit ARM | 80 bytes **M** | same |
+| `e9p_session` | 28 | 40 |
+| `e9p_fid` | 16 | 16 |
+| `e9p_node` (flash) | 16 | 24 |
+| `e9p_provider` (flash) | 28 | 56 |
+| `e9p_msg` | 272 | 280 |
+| `e9p_stat` | 80 | 112 |
 
-The ESP32-S3 core (Xtensa LX7) is a 32-bit target with the same type sizes,
-but no Xtensa compiler was available here, so Xtensa code size is not
-measured. The ARM numbers should be treated as the same order of magnitude.
+Measured with `nm -S` on a probe object.
 
-The codec has no static state: 0 bytes of bss/data.
+## Per connection (RAM)
 
-## Per connection (estimate, design in `interfaces.md`)
+`M` is the negotiated `msize`. Linux requires `M >= 4096`.
 
-Let `M` be the negotiated msize. Linux requires `M >= 4096`.
-
-| Component | Bytes | Notes |
+| Component | Bytes | Status |
 |---|---|---|
-| rx buffer | M | holds one T-frame; decoded views point into it |
-| tx buffer | M | holds one R-frame; reads can fill it in place |
-| FID table | about 12 x max_fids | fid, node index, open mode, dir cursor; 32 fids is about 400 bytes |
-| Session header | about 32 | state, negotiated msize |
-| Deferred requests (#4) | about 16 x max_pending | zero in v1 |
-| Handler stack | about 1 KiB | one `e9p_msg` (272) for decode, one for encode, plus a stat (80) and call frames; to be measured |
+| rx buffer | `M` | design |
+| tx buffer | `M` | design |
+| session memory | `28 + 16 x max_fids` = 540 for 32 fids (`E9P_SESSION_MEM`) | computed from measured sizes |
+| handler stack | about 1.1 KiB | see below |
 
-Total for `M = 4096`, 32 fids, no deferred requests: about **8.6 KiB** of
-RAM per connection, dominated by the two buffers. If the handler is strictly
-sequential (one request fully answered before the next is read, i.e. until
-blocking reads exist) one buffer could be shared, giving about 4.6 KiB;
-this is a possible later option and is not assumed.
+Total for `M = 4096`, 32 fids: 8192 + 540 = **8732 bytes (8.5 KiB)** plus
+the handler stack. For 16 fids: 8476 bytes. For `M = 8192`: about 16.9 KiB.
 
-`lwIP` socket and TCP buffers are outside this figure and are controlled by
-the ESP-IDF configuration.
+### Stack
 
-## Throughput bound
+`e9p_session_handle` has a 912-byte frame on Cortex-M4 **M**
+(`-fstack-usage`; the handlers are inlined, so this includes the two
+`e9p_msg` temporaries, 2 x 272 bytes, and a 16-entry qid array). Callee
+frames reported by the same tool: `e9p_unpack` 64, `rd_stat` 64, `rd_str`
+24, `e9p_pack` 40, `wr_stat` 16, `node_stat` 48, `e9p_stat_pack` 32. A
+worst-case call chain adds roughly 150 to 200 bytes, so about **1.1 KiB**
+excluding provider callbacks and the transport. That chain figure is an
+**estimate** (no whole-program stack analysis was run). A 2 KiB task stack
+is a plausible starting point if provider callbacks are small; this is
+**unverified** and must be confirmed on the ESP-IDF port.
 
-One read returns at most `M - 11` bytes of data, and Linux asks for
-`M - 24`. At `M = 4096` that is 4072 bytes per round trip. This bounds
-bulk transfer; it is irrelevant for LED/button control. No latency or
-throughput numbers have been measured.
+## Flash for the resource tree
 
-## What would change these numbers
+16 bytes per node on a 32-bit target plus its name string. The sample tree in
+the README (about 8 nodes) is roughly 130 bytes plus names.
 
-- Larger msize improves bulk reads at 2 x M RAM.
-- More than one connection multiplies the per-connection figure.
-- Many dentries per `ls` on a larger tree increase the fid count (review
-  item C4).
+## Observed fid usage
+
+The only measured peak is from the synthetic fuzzer (16 of 16 used), which is
+not representative. **Hypothesis:** a real Linux session on a small tree uses
+fewer than 16 fids; `e9p_session_fids_peak()` exists so issue #2 can measure
+it and fix the default.
+
+## Not measured
+
+Latency, throughput, lwIP buffers, Xtensa code size, heap use of the
+transport. The per-read data limit is `M - 11` bytes (4085 at `M = 4096`);
+Linux asks for `M - 24`.
+
+## Effect of choices
+
+- Larger `msize` improves bulk reads at 2 x `M` RAM per connection.
+- Each additional connection costs one full per-connection figure.
+- A single shared buffer would save `M` bytes but is incompatible with the
+  deferred-reply design (a reply may be built while the next request
+  arrives), so it is not planned.

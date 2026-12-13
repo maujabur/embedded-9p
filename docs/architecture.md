@@ -26,6 +26,21 @@ No internet-facing plaintext 9P. Use trusted isolated networks in the first prot
 
 9P may coexist with MQTT, but the resource provider is the source of truth. Publish/subscribe semantics remain MQTT's responsibility; 9P reads are request/response and event streams must be designed deliberately.
 
+## AD-007: Qid ownership
+The core assigns `qid.path` (node index + 1) and `qid.version` (0). Applications keep their own `app_id` in the node, never sent on the wire. See docs/interfaces.md.
+
+## AD-008: Permissions without identity
+There is no authentication, so one principal exists. The core enforces only the "other" permission bits. Documented in docs/semantics.md.
+
+## AD-009: Error strings
+Rerror text comes from the Linux client's errno table so v9fs reports the intended errno. Providers return numeric codes.
+
+## AD-010: Connection policy lives in the transport
+The core is connection-agnostic. Admission, keepalive and eviction policy are transport configuration; the default must not let a new connection cut off a working session. See docs/transport.md.
+
+## AD-011: Caller-owned memory
+The session lives in caller-provided, aligned memory sized by `E9P_SESSION_MEM`. No allocation, no globals.
+
 ## Acceptance sequence
 
 1. Host protocol conformance with deterministic synthetic resources.

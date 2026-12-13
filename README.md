@@ -56,10 +56,14 @@ This command is a **target acceptance test**, not a claim that current repositor
 See the project issues for protocol groundwork, Linux interoperability, ESP32 port and reliability validation.
 
 ## Status
-**Early implementation.** The portable 9P2000 wire codec exists with host tests (golden bytes, malformed frames, fuzzing). There is still no protocol state machine, no TCP server, no Linux mount test and no hardware validation.
+**Early implementation, host-tested only.** The portable core exists: a bounded 9P2000 wire codec and a session state machine (version, auth refusal, attach, walk, open, read, write, clunk, remove refusal, stat, flush, blank wstat, directory reads) driven by a static resource tree and provider callbacks. It passes golden, malformed-input and random-session fuzz tests under ASan/UBSan.
+
+Not done: no TCP transport, no Linux `mount` test, no blocking reads, no ESP-IDF port, no hardware validation. See `docs/` for what is measured, estimated or unverified.
 
 ```sh
 make test SAN=1    # build and run host tests with ASan + UBSan
 ```
 
-Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey of existing implementations](docs/survey.md), [public interfaces](docs/interfaces.md), [memory estimate](docs/memory.md).
+Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey](docs/survey.md), [interfaces](docs/interfaces.md), [protocol semantics](docs/semantics.md), [transport contract](docs/transport.md), [memory](docs/memory.md).
+
+License: [MIT](LICENSE).
