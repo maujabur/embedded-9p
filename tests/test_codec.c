@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Host-side tests for the 9P2000 codec: golden bytes, malformed frames,
  * encode limits and deterministic mutation fuzzing. No dependencies.
  * Build/run: `make test` (uses ASan+UBSan when `make SAN=1`). */

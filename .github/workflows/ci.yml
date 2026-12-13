@@ -29,11 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
-      - name: build codec for Cortex-M0+ and M4
+      - name: build core for Cortex-M0+ and M4, report size and stack
         run: |
           for cpu in cortex-m0plus cortex-m4; do
-            arm-none-eabi-gcc -mcpu=$cpu -mthumb -Os -std=c99 -pedantic \
-              -Wall -Wextra -Wconversion -Werror -ffreestanding \
-              -Iinclude -c src/e9p_codec.c -o /tmp/$cpu.o
-            arm-none-eabi-size /tmp/$cpu.o
+            for f in e9p_codec e9p_core; do
+              arm-none-eabi-gcc -mcpu=$cpu -mthumb -Os -std=c99 -pedantic \
+                -Wall -Wextra -Wconversion -Werror -ffreestanding \
+                -fstack-usage -Iinclude -c src/$f.c -o /tmp/$cpu-$f.o
+            done
+            arm-none-eabi-size /tmp/$cpu-e9p_codec.o /tmp/$cpu-e9p_core.o
           done
+          grep e9p_session_handle /tmp/*.su || true

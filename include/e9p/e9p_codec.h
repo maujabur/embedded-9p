@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * e9p_codec.h - bounded, allocation-free 9P2000 message codec.
  *
@@ -105,7 +106,9 @@ typedef enum e9p_status {
     E9P_ERR_STRING,   /* string contains NUL                               */
     E9P_ERR_LIMIT,    /* nwname/nwqid > E9P_MAXWELEM                       */
     E9P_ERR_STAT,     /* stat internal size inconsistent                   */
-    E9P_ERR_NOSPACE   /* output buffer too small (pack only)               */
+    E9P_ERR_NOSPACE,  /* output/session memory too small                   */
+    E9P_ERR_ALIGN,    /* caller-provided memory is misaligned (session)    */
+    E9P_ERR_TREE      /* invalid static resource tree (session init)       */
 } e9p_status;
 
 /* Short constant name for diagnostics ("E9P_ERR_SHORT"). Never NULL. */

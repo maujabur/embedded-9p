@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* e9p_codec.c - bounded 9P2000 codec. See include/e9p/e9p_codec.h. */
 #include "e9p/e9p_codec.h"
 
@@ -22,6 +23,8 @@ const char *e9p_status_name(e9p_status s)
     case E9P_ERR_LIMIT: return "E9P_ERR_LIMIT";
     case E9P_ERR_STAT: return "E9P_ERR_STAT";
     case E9P_ERR_NOSPACE: return "E9P_ERR_NOSPACE";
+    case E9P_ERR_ALIGN: return "E9P_ERR_ALIGN";
+    case E9P_ERR_TREE: return "E9P_ERR_TREE";
     }
     return "E9P_ERR_UNKNOWN";
 }

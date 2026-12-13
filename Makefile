@@ -14,28 +14,31 @@ ifeq ($(SAN),1)
 CFLAGS += -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 endif
 
-LIB_SRC := src/e9p_codec.c
+LIB_OBJ := $(BUILD)/e9p_codec.o $(BUILD)/e9p_core.o
+HDRS    := $(wildcard include/e9p/*.h)
 
 .PHONY: all test size clean
 all: $(BUILD)/libe9p.a
 
-$(BUILD)/%.o: src/%.c include/e9p/e9p_codec.h
+$(BUILD)/%.o: src/%.c $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(WARN) $(INC) -c $< -o $@
 
-$(BUILD)/libe9p.a: $(BUILD)/e9p_codec.o
+$(BUILD)/libe9p.a: $(LIB_OBJ)
 	$(AR) rcs $@ $^
 
-$(BUILD)/test_codec: tests/test_codec.c $(BUILD)/libe9p.a
+$(BUILD)/test_%: tests/test_%.c $(BUILD)/libe9p.a
 	$(CC) $(CFLAGS) $(WARN) -Wno-missing-prototypes $(INC) $< $(BUILD)/libe9p.a -o $@
 
-test: $(BUILD)/test_codec
+test: $(BUILD)/test_codec $(BUILD)/test_core
 	$(BUILD)/test_codec
+	$(BUILD)/test_core
 
 size:
 	@mkdir -p $(BUILD)
-	$(CC) -Os $(WARN) $(INC) -c src/e9p_codec.c -o $(BUILD)/size.o
-	size $(BUILD)/size.o
+	$(CC) -Os $(WARN) $(INC) -c src/e9p_codec.c -o $(BUILD)/size_codec.o
+	$(CC) -Os $(WARN) $(INC) -c src/e9p_core.c -o $(BUILD)/size_core.o
+	size $(BUILD)/size_codec.o $(BUILD)/size_core.o
 
 clean:
 	rm -rf $(BUILD)
