@@ -56,14 +56,18 @@ This command is a **target acceptance test**, not a claim that current repositor
 See the project issues for protocol groundwork, Linux interoperability, ESP32 port and reliability validation.
 
 ## Status
-**Early implementation, host-tested only.** The portable core exists: a bounded 9P2000 wire codec and a session state machine (version, auth refusal, attach, walk, open, read, write, clunk, remove refusal, stat, flush, blank wstat, directory reads) driven by a static resource tree and provider callbacks. It passes golden, malformed-input and random-session fuzz tests under ASan/UBSan.
+**Linux v9fs mount validated on one kernel (6.12.113) over loopback; no ESP-IDF port, no hardware.** The portable core exists: a bounded 9P2000 wire codec and a session state machine (version, auth refusal, attach, walk, open, read, write, clunk, remove refusal, stat, flush, blank wstat, directory reads) driven by a static resource tree and provider callbacks. It passes golden, malformed-input and random-session fuzz tests under ASan/UBSan.
 
-Not done: no TCP transport, no Linux `mount` test, no blocking reads, no ESP-IDF port, no hardware validation. See `docs/` for what is measured, estimated or unverified.
+A POSIX TCP transport (`src/posix/`, `include/e9p/e9p_tcp.h`) and a synthetic resource tree (`examples/`) serve it. `ls`, `cat`, `stat`, writes, `..`, permissions, fsync, concurrent access, remount and recovery were run through the real Linux client: see [linux-mount.md](docs/linux-mount.md) for the procedure, kernel, mount options and measured results.
+
+Not done: blocking reads (`tail -f` does not follow), reported file lengths (declared length is always 0), reconnection inside a mount (the kernel does not do it), measurement of silent network loss, ESP-IDF port, hardware validation. See `docs/` for what is measured, estimated or unverified.
 
 ```sh
-make test SAN=1    # build and run host tests with ASan + UBSan
+make test SAN=1    # build and run host tests with ASan + UBSan (includes TCP transport tests)
+make server        # build/e9p_synth_server, POSIX TCP server over the synthetic tree
+tests/mount_smoke.sh   # real Linux mount test, needs sudo (see docs/linux-mount.md)
 ```
 
-Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey](docs/survey.md), [interfaces](docs/interfaces.md), [protocol semantics](docs/semantics.md), [transport contract](docs/transport.md), [memory](docs/memory.md).
+Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey](docs/survey.md), [interfaces](docs/interfaces.md), [protocol semantics](docs/semantics.md), [transport contract](docs/transport.md), [memory](docs/memory.md), [Linux mount results](docs/linux-mount.md).
 
 License: [MIT](LICENSE).

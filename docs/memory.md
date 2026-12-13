@@ -64,10 +64,11 @@ the README (about 8 nodes) is roughly 130 bytes plus names.
 
 ## Observed fid usage
 
-The only measured peak is from the synthetic fuzzer (16 of 16 used), which is
-not representative. **Hypothesis:** a real Linux session on a small tree uses
-fewer than 16 fids; `e9p_session_fids_peak()` exists so issue #2 can measure
-it and fix the default.
+Measured with a real Linux client (kernel 6.12.113, `cache=none`, the
+synthetic tree of 12 nodes; docs/linux-mount.md): 3 fids for `ls`/`stat`/`cat`
+in sequence, 12 with eight parallel workers, and the 32-entry table filled when
+24 files were open at once. The fuzzer's 16 of 16 is not representative.
+Inference: about one fid per distinct path touched plus one per open file.
 
 ## Not measured
 

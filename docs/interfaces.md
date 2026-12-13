@@ -99,6 +99,7 @@ typedef struct e9p_provider {
                      const uint8_t *buf, uint32_t count);
     int32_t (*open)(void *ctx, const e9p_node *n, uint8_t mode);
     void    (*clunk)(void *ctx, const e9p_node *n);
+    int32_t (*truncate)(void *ctx, const e9p_node *n, uint64_t length); /* optional */
 } e9p_provider;
 ```
 
@@ -110,6 +111,10 @@ typedef struct e9p_provider {
   an i/o error.
 - `clunk` is called exactly once for each successful open, including when a
   session reset discards the fid.
+- `truncate` (optional, added at the end of the structure; NULL keeps old
+  providers valid) runs for a length-only `Twstat`, which is how Linux sends
+  `open(O_TRUNC)`. The core has checked that the node is a file with the
+  other-write bit. NULL: length 0 is a no-op, other lengths are refused.
 - Directories are never passed to `read` or `write`.
 
 ### Nodes, identity and qid (implemented)
@@ -131,6 +136,22 @@ remounts. Table rules are checked by `e9p_session_init` (`E9P_ERR_TREE`):
 root first and a directory, parent index below child index, parent is a
 directory, valid unique sibling names, mode bits limited to `DMDIR | 0777`.
 Dynamic trees are out of scope for this phase.
+
+## 2b. POSIX TCP transport: `include/e9p/e9p_tcp.h` (implemented)
+
+Not part of the portable core. One thread, one `poll()` loop, storage
+allocated once in `e9p_tcp_create`.
+
+| Function | Purpose |
+|---|---|
+| `e9p_tcp_config_default(&cfg)` | safe defaults (127.0.0.1:5640, msize 8192, 32 fids, 1 connection) |
+| `e9p_tcp_create(&cfg, &err)` | listen socket + per-connection sessions and buffers |
+| `e9p_tcp_run_once(srv, ms)` / `e9p_tcp_run(srv)` | serve; `e9p_tcp_stop` is async-signal-safe |
+| `e9p_tcp_stats_get(srv, &st)` | counters: accepted, rejected, evicted, frames, drops, timeouts, partial sends, peak fids |
+| `e9p_tcp_destroy(srv)` | resets every session (provider `clunk` runs) and closes sockets |
+
+Limits: `max_conns` 1 to 16, `max_waiting` 0 to 8, `msize_max`, `max_fids`.
+Admission hook: `e9p_admit_fn` (see transport.md section 3).
 
 ## 3. Deferred replies (designed, not implemented)
 
@@ -177,6 +198,9 @@ rewriting callers:
   layout beyond `e9p_msg`.
 
 ## Change log
+- 2026-12-13 (issue #2): `e9p_provider.truncate` appended (optional); core accepts
+  a length-only `Twstat` (Linux `open(O_TRUNC)`). POSIX transport added in
+  `e9p_tcp.h`. No existing signature changed.
 
 - 2026-12-13: codec header introduced (issue #1, step 1).
 - 2026-12-13: `e9p.h` introduced: session, provider, errors, memory macros.

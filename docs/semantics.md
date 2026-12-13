@@ -39,7 +39,7 @@ becomes `ESERVERFAULT`. The table is in `e9p_core.c` (`err_text`).
 | Tclunk | Releases the fid; calls provider `clunk` if it had been opened | |
 | Tremove | Releases the fid (clunk semantics) and then replies Rerror `permission denied` | Spec remove(9P): the fid is clunked even when removal fails |
 | Tstat | Builds stat from the node: `length` 0, `atime`/`mtime` 0, `qid.version` 0, uid/gid/muid = provider `owner`, root is named `/` | |
-| Twstat | Accepted only if every field is "don't touch" (all ones / empty string); otherwise Rerror `wstat prohibited` | v9fs `fsync` sends exactly this blank wstat (`v9fs_file_fsync`, `v9fs_blank_wstat`) |
+| Twstat | Accepted if every field is "don't touch" (all ones / empty string). Also accepted: only `length` set, optionally with `atime`/`mtime`, on a file with the other-write bit: the provider's optional `truncate(length)` runs (error codes pass through); without it length 0 is a no-op and other lengths give `wstat prohibited`. Directories: `wstat prohibited`; read-only files: `permission denied`. Anything else, including times alone: `wstat prohibited` | v9fs `fsync` sends the blank wstat (`v9fs_file_fsync`, `v9fs_blank_wstat`). `open(O_TRUNC)` and `truncate(2)` arrive as the length-only form (**measured**, kernel 6.12.113, linux-mount.md) |
 | Tflush | Rflush immediately: nothing is ever pending in this release | Reserved for #4, see interfaces.md |
 
 ## Twalk in detail
@@ -83,7 +83,9 @@ against v9fs; the kernel normally resolves `..` itself.
   identity): OREAD/ORDWR need 0004, OWRITE/ORDWR/OTRUNC need 0002, OEXEC
   needs 0001. Mode 0600 therefore means "no client may open it".
 - OTRUNC on a writable synthetic file is accepted and is a no-op unless the
-  provider's `open` acts on it. This keeps `echo 1 > led` working.
+  provider's `open` acts on it. **Measured:** the Linux client does not rely on
+  this; it truncates with a length-only Twstat (see Twstat above), and that
+  is what keeps `echo 1 > led` working.
 - The provider's `open` may veto with an error code; the fid stays closed
   and usable.
 - Ropen: `qid` of the node, `iounit = msize - 24`.

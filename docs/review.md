@@ -118,12 +118,12 @@ independent implementation (the v9fs kernel client in #2, or the plan9port
 | C1 deferred reply | `E9P_PENDING` and `max_pending` reserved; lifecycle designed in interfaces.md section 3; not implemented. |
 | C2 Tversion reset | Implemented and tested (provider `clunk` runs for open fids). |
 | C3 newest-wins | **Withdrawn.** Replaced by configurable admission policies and keepalive analysis in [transport.md](transport.md). Default proposal is to keep the existing session. |
-| C4 fid budget | Default 32, configurable; `e9p_session_fids_peak()` added for measurement. Still a hypothesis until a real mount is observed. |
-| C5 OTRUNC | Implemented: accepted as a no-op on writable files. |
+| C4 fid budget | Default 32, configurable; `e9p_session_fids_peak()` added for measurement. **Measured in #2 (linux-mount.md):** 3 fids for sequential ls/stat/cat, 12 with 8 parallel workers, 32 (full) with 24 files open at once. No per-uid attach with `version=9p2000` (kernel reports `access=any`). |
+| C5 OTRUNC | Accepted as a no-op on writable files, **but the mechanism was wrong**: the Linux client truncates with a length-only Twstat, which the core refused (EPERM on `echo 1 > led`). Fixed in #2 (`52e556f`): provider `truncate` hook. |
 | C6 directory cursor | Implemented and tested (rewind, chained offsets, no split entries). |
-| C7 length 0 | Implemented (`length = 0`); `cat`/`tail` behavior still **[unverified]**, needs #2. |
-| C8 early mount test | Pending: waiting for the transport (Primo 002). |
-| C9 independent vectors | Pending. The new session tests are also derived from the spec and kernel source by the same author. |
+| C7 length 0 | Implemented (`length = 0`). **Measured in #2:** `cat` and `dd` terminate correctly; `tail` and `tail -n/-c` work; `tail -f` repeats the text with `file truncated`; `>>` appends at offset 0. See linux-mount.md, proposal P1. |
+| C8 early mount test | Done in #2. |
+| C9 independent vectors | Partly met in #2: the Linux kernel client exercised version, attach, walk, open, read, write, clunk, stat, wstat, and directory reads; the TCP tests use a hand-written client that does not share the codec. Golden vectors were not cross-checked against a second implementation (plan9port/libixp not used). |
 | Open name rules | Decided by 005: names are validated by the state machine and provider; `..` is handled per spec (see semantics.md). |
 
 Findings from the second pass over the specification and kernel:

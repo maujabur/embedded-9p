@@ -4,9 +4,20 @@ For the agents building the transports (POSIX TCP harness in issue #2, then
 lwIP in #3). The core never touches sockets; this document says what the
 transport must do and which connection policies are open.
 
-Status: the contract (section 1) is implemented by the core and tested. The
-admission policies (section 3) are a **design proposal**; nothing here is
-implemented in a transport yet.
+Status: the contract (section 1) is implemented by the core and by the POSIX
+transport (`src/posix/e9p_tcp.c`) and tested over real sockets and with the
+Linux client. Of the admission policies (section 3), `REJECT_NEW` + `grace`,
+keepalive and the policy hook are implemented; the others are not. Measured
+results: [linux-mount.md](linux-mount.md).
+
+Implemented in the POSIX transport: one thread and one `poll()` loop;
+`max_conns` (1 to 16) sessions, each with its own rx/tx buffers of `msize_max`;
+a bounded wait queue (`max_waiting`, `grace_ms`); a hook
+(`e9p_admit_fn`) that can return HOLD, REJECT or EVICT a given active
+connection; `TCP_KEEPIDLE/INTVL/CNT` on accepted sockets; a frame timeout
+(first byte to complete frame, default 5 s); a send timeout (reply not
+draining, default 10 s); no timeout between frames. A reply the socket cannot
+take is queued and the connection is not read again until it drains.
 
 ## 1. Contract with `e9p_session_handle()`
 
@@ -48,13 +59,19 @@ Read from `net/9p/trans_fd.c` and `client.c` (master, 2026-12-13):
 - The kernel TCP transport does not enable TCP keepalive: the string
   `KEEPALIVE` does not occur in `trans_fd.c`. If the device disappears, the
   client learns it only when its own transmissions time out at the TCP
-  level. **[unverified]** how long that takes in practice; measure in #2.
+  level. **[unmeasured]**: no packet loss was injected in #2 (needs a network
+  namespace and `tc netem`, see linux-mount.md proposal P3).
 - A request in flight on a dead connection stays blocked until the
   transport reports an error. On error the client marks the connection
   `Disconnected` and fails outstanding requests (`trans_fd.c` sets
   `client->status = Disconnected`). The mount is then stale; recovery is
   unmount (`umount -f` or `-l`) and mount again. I found no code path that
-  reconnects inside the same mount **[unverified]**; confirm in #2.
+  reconnects inside the same mount. **Measured (#2):** after the server was
+  killed, requests failed with `EIO` within 15 ms and a plain `umount` took
+  50 to 74 ms; a remount against a new server worked.
+- **Measured (#2):** the client has no timeout for a server that stays
+  connected but silent. A frozen server left `cat` in uninterruptible sleep
+  until the server answered or the connection closed.
 - Therefore the device will see a *new TCP connection and a new Tversion*
   after every recovery, never a resumed session.
 
