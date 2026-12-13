@@ -585,6 +585,61 @@ static void test_concurrent_clients(void)
     e9p_tcp_destroy(e.srv);
 }
 
+/* What the Linux client sends for "echo x > scratch": a length-only Twstat
+ * (with mtime) before the write. Found by the first real mount. */
+static void test_truncate_wstat(void)
+{
+    env e;
+    int fd;
+    size_t n, k = 0;
+    uint8_t st[64];
+    env_open(&e, NULL);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    n = mk(tx, 110, 2, "wwhs", 1u, 10u, 1, "scratch");
+    CHECK(rpc(&e, fd, n) == 111);
+    n = mk(tx, 112, 3, "wb", 10u, 1);
+    CHECK(rpc(&e, fd, n) == 113);
+    n = mk(tx, 118, 4, "wqD", 10u, (uint64_t)0, "hello\n", 6u);
+    CHECK(rpc(&e, fd, n) == 119);
+    CHECK(e.sy.scratch_len == 6);
+    /* Twstat: stat[n] = size[2] type[2] dev[4] qid[13] mode[4] atime[4]
+     * mtime[4] length[8] name uid gid muid (4 empty strings). */
+    put(st, &k, 0, 2); /* patched below */
+    put(st, &k, 0xffff, 2);
+    put(st, &k, 0xffffffffu, 4);
+    st[k++] = 0xff;
+    put(st, &k, 0xffffffffu, 4);
+    put(st, &k, 0xffffffffffffffffull, 8);
+    put(st, &k, 0xffffffffu, 4); /* mode */
+    put(st, &k, 0xffffffffu, 4); /* atime */
+    put(st, &k, 1234, 4);        /* mtime, as the VFS adds it */
+    put(st, &k, 0, 8);           /* length 0 */
+    put(st, &k, 0, 8);           /* four empty strings */
+    st[0] = (uint8_t)(k - 2);
+    st[1] = 0;
+    /* Twstat by hand: fid[4] nstat[2] stat[nstat] */
+    {
+        size_t z = 0;
+        put(tx, &z, 0, 4);
+        tx[z++] = 126;
+        put(tx, &z, 5, 2);
+        put(tx, &z, 10, 4);
+        put(tx, &z, k, 2);
+        memcpy(tx + z, st, k);
+        z += k;
+        {
+            size_t w = 0;
+            put(tx, &w, z, 4);
+        }
+        n = z;
+    }
+    CHECK(rpc(&e, fd, n) == 127);
+    CHECK(e.sy.scratch_len == 0);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
 static void test_shutdown_releases_fids(void)
 {
     env e;
@@ -612,6 +667,7 @@ int main(void)
     test_admission_reject_new();
     test_admission_hook_evicts_idle();
     test_concurrent_clients();
+    test_truncate_wstat();
     test_shutdown_releases_fids();
     printf("test_tcp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

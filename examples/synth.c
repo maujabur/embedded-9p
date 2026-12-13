@@ -165,9 +165,27 @@ static void p_clunk(void *ctx, const e9p_node *n)
     s->clunks++;
 }
 
+/* Linux sends open(O_TRUNC) and truncate(2) as a Twstat with a length. Only
+ * scratch holds data; for the other writable nodes length 0 means "start
+ * from nothing", which is already true of a command or a sink. */
+static int32_t p_truncate(void *ctx, const e9p_node *n, uint64_t length)
+{
+    synth *s = ctx;
+    if (n->app_id == SYNTH_SCRATCH) {
+        if (length > SYNTH_SCRATCH_MAX)
+            return -E9P_E_NOSPC;
+        if (length > s->scratch_len)
+            memset(s->scratch + s->scratch_len, 0,
+                   (size_t)length - s->scratch_len);
+        s->scratch_len = (uint32_t)length;
+        return 0;
+    }
+    return length == 0 ? 0 : -E9P_E_INVAL;
+}
+
 const e9p_provider synth_provider = {
     nodes, (uint16_t)(sizeof nodes / sizeof nodes[0]), "e9p",
-    p_read, p_write, p_open, p_clunk,
+    p_read, p_write, p_open, p_clunk, p_truncate,
 };
 
 void synth_init(synth *s)
