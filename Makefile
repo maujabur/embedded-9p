@@ -3,6 +3,7 @@
 #   make test SAN=1      same with ASan + UBSan
 #   make CC=clang test
 #   make size            code size of the codec object (host, -Os)
+#   make server          build/e9p_synth_server (POSIX TCP + synthetic tree)
 CC      ?= cc
 BUILD   ?= build
 CFLAGS  ?= -O2 -g
@@ -17,22 +18,38 @@ endif
 LIB_OBJ := $(BUILD)/e9p_codec.o $(BUILD)/e9p_core.o
 HDRS    := $(wildcard include/e9p/*.h)
 
-.PHONY: all test size clean
+TCP_OBJ := $(BUILD)/e9p_tcp.o
+EX_OBJ  := $(BUILD)/synth.o
+.PHONY: all test size clean server
 all: $(BUILD)/libe9p.a
+server: $(BUILD)/e9p_synth_server
 
 $(BUILD)/%.o: src/%.c $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(WARN) $(INC) -c $< -o $@
 
+$(BUILD)/e9p_tcp.o: src/posix/e9p_tcp.c $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(WARN) $(INC) -c $< -o $@
+$(BUILD)/synth.o: examples/synth.c examples/synth.h $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(WARN) $(INC) -Iexamples -c $< -o $@
 $(BUILD)/libe9p.a: $(LIB_OBJ)
 	$(AR) rcs $@ $^
+$(BUILD)/libe9p_tcp.a: $(TCP_OBJ)
+	$(AR) rcs $@ $^
+$(BUILD)/e9p_synth_server: examples/e9p_synth_server.c $(EX_OBJ) $(BUILD)/libe9p_tcp.a $(BUILD)/libe9p.a
+	$(CC) $(CFLAGS) $(WARN) $(INC) -Iexamples $< $(EX_OBJ) $(BUILD)/libe9p_tcp.a $(BUILD)/libe9p.a -o $@
+$(BUILD)/test_tcp: tests/test_tcp.c $(EX_OBJ) $(BUILD)/libe9p_tcp.a $(BUILD)/libe9p.a
+	$(CC) $(CFLAGS) $(WARN) -Wno-missing-prototypes $(INC) -Iexamples $< $(EX_OBJ) $(BUILD)/libe9p_tcp.a $(BUILD)/libe9p.a -o $@
 
 $(BUILD)/test_%: tests/test_%.c $(BUILD)/libe9p.a
 	$(CC) $(CFLAGS) $(WARN) -Wno-missing-prototypes $(INC) $< $(BUILD)/libe9p.a -o $@
 
-test: $(BUILD)/test_codec $(BUILD)/test_core
+test: $(BUILD)/test_codec $(BUILD)/test_core $(BUILD)/test_tcp
 	$(BUILD)/test_codec
 	$(BUILD)/test_core
+	$(BUILD)/test_tcp
 
 size:
 	@mkdir -p $(BUILD)
