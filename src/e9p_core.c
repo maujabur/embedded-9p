@@ -247,6 +247,8 @@ static void node_stat(const e9p_session *s, uint16_t i, e9p_stat *st)
     memset(st, 0, sizeof *st);
     st->qid = node_qid(s, i);
     st->mode = n->mode;
+    if (!(n->mode & E9P_DMDIR) && s->prov->length)
+        st->length = s->prov->length(s->ctx, n);
     st->name = (i == 0) ? e9p_str_from_cstr("/") : e9p_str_from_cstr(n->name);
     st->uid = owner;
     st->gid = owner;

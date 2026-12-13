@@ -146,6 +146,15 @@ typedef struct e9p_node {
  *        node is a file with the "other" write bit. Return 0 or -E9P_E_x.
  *        With NULL the core accepts length 0 as a no-op and refuses other
  *        lengths ("wstat prohibited").
+ * length: optional, appended after truncate. Returns the length to report in
+ *        Tstat and in directory entries for a FILE node (never called for
+ *        directories, which report 0). NULL: every file reports 0, the
+ *        behaviour before this field existed. It must not fail or block.
+ *        Consistency rules between stat, read, write and truncate are in
+ *        docs/semantics.md ("Resource kinds and length"); in short, for finite
+ *        content the length is exactly what a read from offset 0 returns before
+ *        end of file, and a state that changes between calls should report a
+ *        fixed width or 0, not its momentary size.
  *
  * A NULL read or write on a node that is opened for it yields "Function not
  * implemented". */
@@ -160,6 +169,7 @@ typedef struct e9p_provider {
     int32_t (*open)(void *ctx, const e9p_node *n, uint8_t mode);
     void (*clunk)(void *ctx, const e9p_node *n);
     int32_t (*truncate)(void *ctx, const e9p_node *n, uint64_t length);
+    uint64_t (*length)(void *ctx, const e9p_node *n);
 } e9p_provider;
 
 /* ---- Session --------------------------------------------------------- */

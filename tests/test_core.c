@@ -79,6 +79,8 @@ typedef struct {
     int truncs;
     uint64_t trunc_len;
     int trunc_rc;    /* returned by truncate */
+    uint64_t len;    /* reported for led and status by p_length */
+    int lengths;     /* p_length calls */
 } pctx;
 
 static int32_t p_read(void *c, const e9p_node *n, uint64_t off, uint8_t *buf,
@@ -152,8 +154,18 @@ static int32_t p_trunc(void *c, const e9p_node *n, uint64_t len)
     p->trunc_len = len;
     return 0;
 }
+static uint64_t p_length(void *c, const e9p_node *n)
+{
+    pctx *p = c;
+    p->lengths++;
+    if (n == &tree[N_LED])
+        return p->len;
+    if (n == &tree[N_STATUS])
+        return 0x123456789ull; /* above 32 bits */
+    return 0;
+}
 static e9p_provider prov = {tree, N_COUNT, "e9p", p_read, p_write, p_open,
-                            p_clunk, p_trunc};
+                            p_clunk, p_trunc, p_length};
 
 /* ---- Harness --------------------------------------------------------- */
 
@@ -754,6 +766,19 @@ static void parse_dir(const uint8_t *d, size_t n, const char **names, int *cnt,
     }
 }
 
+static void test_length(void)
+{
+    fresh(); /* provider with a length hook */
+    CHECK(do_walk(0, 1, "status") == E9P_DONE);
+    CHECK(do_simple(E9P_TSTAT, 1) == E9P_DONE &&
+          R.u.rstat.stat.length == 0x123456789ull);
+    CHECK(do_simple(E9P_TSTAT, 0) == E9P_DONE && R.u.rstat.stat.length == 0);
+    prov.length = NULL; /* old providers: every file reports 0 */
+    fresh();
+    CHECK(do_walk(0, 1, "status") == E9P_DONE);
+    CHECK(do_simple(E9P_TSTAT, 1) == E9P_DONE && R.u.rstat.stat.length == 0);
+    prov.length = p_length;
+}
 static void test_dir_read(void)
 {
     const char *names[16];
@@ -784,6 +809,12 @@ static void test_dir_read(void)
                                  &st, &used), E9P_OK);
         CHECK(str_is(st.name, "gpio") && st.qid.type == E9P_QTDIR);
         CHECK(st.mode == (E9P_DMDIR | 0555) && st.qid.path == N_GPIO + 1);
+        CHECK(st.length == 0); /* directories never ask the provider */
+        /* directory entries carry the provider's length, above 32 bits too,
+         * and it is the same number Tstat reports for the file */
+        CHECK_ST(e9p_stat_unpack(R.u.rread.data + sizes[0], R.u.rread.count,
+                                 &st, &used), E9P_OK);
+        CHECK(str_is(st.name, "status") && st.length == 0x123456789ull);
     }
 
     /* read one entry at a time: counts exactly fitting each entry */
@@ -831,6 +862,9 @@ static void test_stat_wstat(void)
     CHECK(do_simple(E9P_TSTAT, 1) == E9P_DONE && is_type(E9P_RSTAT));
     CHECK(str_is(R.u.rstat.stat.name, "led") && R.u.rstat.stat.mode == 0666);
     CHECK(R.u.rstat.stat.qid.path == N_LED + 1 && R.u.rstat.stat.length == 0);
+    pc.len = 77; /* provider-reported length follows the provider */
+    CHECK(do_simple(E9P_TSTAT, 1) == E9P_DONE && R.u.rstat.stat.length == 77);
+    pc.len = 0;
     CHECK(str_is(R.u.rstat.stat.uid, "e9p") && str_is(R.u.rstat.stat.muid, "e9p"));
     CHECK(do_simple(E9P_TSTAT, 0) == E9P_DONE);
     CHECK(str_is(R.u.rstat.stat.name, "/") && (R.u.rstat.stat.mode & E9P_DMDIR));
@@ -1119,6 +1153,7 @@ int main(void)
     test_create_remove_flush();
     test_dir_read();
     test_stat_wstat();
+    test_length();
     test_malformed();
     test_msize_limits();
     fuzz_session(400000);
