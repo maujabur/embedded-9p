@@ -66,6 +66,7 @@ test: $(BUILD)/test_codec $(BUILD)/test_core $(BUILD)/test_tcp $(BUILD)/test_tcp
 	$(BUILD)/test_tcp_faults
 	tests/test_errno_oracle.sh $(BUILD)/errno_probe
 	tests/test_script_guards.sh $(BUILD)
+	tests/test_script_e2e.sh $(BUILD)
 
 size:
 	@mkdir -p $(BUILD)

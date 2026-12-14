@@ -16,8 +16,11 @@ window, the accept budget or socket option checks.
 
 Every privileged command the scripts can issue, one line each. Anything not
 listed here is not authorized and not issued. All of them run through the
-scripts' `SUDO` variable (default `sudo`), which is also how the unprivileged
-tests (`tests/test_script_guards.sh`) replace it with a stub.
+scripts' `SUDO` variable. `SUDO`, `MOUNTINFO`, `PROBE_PREFIX` and `PROBE_GUARD` are
+test hooks: they are honoured ONLY when `E9P_TEST_STUBS=1` (set by the
+unprivileged tests, never for a real run). Without it any other value aborts
+the script (exit 2), and the real `sudo` and `/proc/self/mountinfo` are used.
+A stub run prints `STUB MODE` and can never be mistaken for a real one.
 
 | # | Command | Used by | Condition / scope |
 |---|---|---|---|
@@ -30,7 +33,7 @@ tests (`tests/test_script_guards.sh`) replace it with a stub.
 | 7 | `sudo umount /mnt/e9p` (and `/mnt/e9p2` if it unexpectedly mounted) | smoke, admission | only a mount THIS run created, only while its mountinfo identity (mount id, device, fstype) is unchanged |
 | 8 | `sudo umount -f -l <same>` | smoke recovery phases D and E, and recovery after a failed plain umount | same identity rule; used by design in D/E (client leaves with fids open); otherwise only after the plain umount failed |
 | 9 | `sudo rmdir /mnt/e9p` / `/mnt/e9p2` | cleanup | only directories this run created, only if no longer a mount |
-| 10 | `sudo <run-dir>/bin/errno_probe read\|opendir\|open ... ` | smoke phase functional, three cases | root cases only; READ-ONLY (`read /mnt/e9p/secret`, `opendir /mnt/e9p/private`, `open /mnt/e9p/version wronly` with no create/truncate flag). The binary must be the one built for this run: checked by digest, owner (the invoking user) and not group/world writable, and `/mnt/e9p` must still be our mount, immediately before each call |
+| 10 | `sudo <run-dir>/bin/errno_probe read /mnt/e9p/secret`, `... opendir /mnt/e9p/private`, `... open /mnt/e9p/version wronly` | smoke phase functional, exactly these three | root cases only. `read` and `opendir` only read; the third opens the file for WRITING without creating, truncating or writing anything (`wronly`, no `creat`/`trunc`, no data). Before EACH call a guard checks the SHA-256 taken right after this run's build (recorded once, never redefined), owner = invoking user, not group/world writable, location `<run-dir>/bin/errno_probe`, that `/mnt/e9p` is still our registered mount, and that the arguments are one of these three. A privileged probe without a guard is refused. |
 
 Not authorized and never issued: netns, `tc`, sysctl, installation, serial,
 flashing, changes to any existing mount. `tests/netns_silent_loss.sh` stays out
@@ -95,9 +98,21 @@ SERVER_ARGS="--conns 4 --waiting 1 --grace-ms 3000 --setup-ms 3000" \
 # E. Admission against the real client (second mount refused after the grace)
 tests/mount_admission.sh
 
-# F. Recovery phase (kill/freeze/restart), unchanged semantics
+# F. Recovery phase (kill/freeze/restart). Its scenarios (called F-A to F-E
+#    below) start from the mount the script itself made at the top; each later
+#    scenario re-mounts only after the previous mount was released and verified.
 MSIZE=4096 tests/mount_smoke.sh -p recovery
 ```
+
+Exactly two mount points and one set of options are used, in this order:
+
+| Point | Used by | Options |
+|---|---|---|
+| `/mnt/e9p` | runs A, B, C, D, F and the first mount of E | `-t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=<MSIZE>[,extra]` (the exact line is printed in `results.txt`) |
+| `/mnt/e9p2` | run E only, expected to be REFUSED | same options with `msize=4096` |
+
+Nothing else is mounted. The scripts must be started from a clean checkout at
+the SHA under test, one run at a time, as the invoking (non-root) user.
 
 Do not run `tests/netns_silent_loss.sh`: it needs `ip netns` and `tc` and is
 outside this authorization.
@@ -153,13 +168,53 @@ period (2.8 to 6 s here), no second mount exists, the server log shows exactly
 one `refuse ... (grace period expired)` and no other refusal for the window,
 the first session saw no admit/close, and the first mount still reads.
 
-## 4. Failure handling
+## 4. Failure handling, stop and escalation rules
 
-* Any `ABORT:` line (not a 9p mount) means a test must not continue: stop.
-* If the script dies leaving a mount: `sudo umount /mnt/e9p`; only if that
-  hangs, `sudo umount -f -l /mnt/e9p`. The server process exits with the script.
-* Do not delete `build/mount-run`; attach `results.txt` and `server.log` to
-  the report.
+The scripts never resolve doubt by acting. They stop, keep the evidence and
+print `ABORT:` or `RESIDUE:`. Then the operator stops too.
+
+**Stop immediately and escalate to the responsible person (005 / 00i)** on any
+of: an `ABORT:` line of any kind; a `RESIDUE:` line; `FAIL  cleanup left
+residue`; a mount point that is not in the state the scripts printed; a
+mountinfo entry at `/mnt/e9p` or `/mnt/e9p2` whose identity differs from the
+`INFO  acquired mount ... (identity ID:MAJ:MIN:9p)` line; any mount below
+either point; an unreadable `/proc/self/mountinfo`; a process listed as
+`RESIDUE`; or any behavior not described here.
+
+What the scripts do by themselves, and nothing more:
+
+* before every umount (plain, forced or lazy): the mountinfo must be readable,
+  the mount at the point must be exactly the one this run registered, and no
+  mount may exist below it. Otherwise nothing is unmounted and the registry
+  keeps the entry (reported as `RESIDUE`);
+* lazy/forced umount is by design in recovery scenarios F-D and F-E and as a
+  fallback only after a failed plain umount, on the same checks;
+* the exit status is non-zero whenever cleanup left anything behind, even if
+  every test passed.
+
+**Manual recovery is not a script step.** After an `ABORT` or `RESIDUE`, do NOT
+run `umount` by path. First compare `grep -E ' /mnt/e9p2? ' /proc/self/mountinfo`
+with the registered identity in `results.txt`, confirm that nothing is mounted
+below, and list the run's processes by the pids in `results.txt` (pid and start
+time are recorded; do not select by name). Only if identity and descendants
+are certain may the owner issue a plain `umount` of that point. If there is any
+doubt, leave it as it is and ask the owner: an unmount by path can hit exactly
+the mount the script refused to touch. A process "should have exited" is not an
+observation: look.
+
+Keep `build/mount-run/<UTC>-<pid>-<phase>/` and `build/mount-admission/...`
+(results, server log, digests). Do not delete or reuse them.
+
+### Findings status (M002-C-R / M002-D)
+
+Blocking before any run, closed in M002-D (each has a failing-before test):
+simultaneous setup/send deadlines (R4), recovery phase F transition and mount
+life cycle (R1), descendant/unreadable mountinfo/cleanup-status (R1), errno
+classification and exclusive result grammars (R2), digest and allow-list of the
+root probe (R2), admission accounting and monotonic interval.
+
+Open and deferred, with reasons, none of which blocks a run: see the M002-D
+report ("Deferred").
 
 ## 5. Limits of this evidence
 

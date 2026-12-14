@@ -19,30 +19,13 @@ t_bad() { fail=$((fail+1)); echo "FAIL  $1"; }
 want()  { if [ "$2" = "$3" ]; then t_ok; else t_bad "$1: got '$2' want '$3'"; fi; }
 
 # ---- stub sudo + fake mountinfo -------------------------------------------
-export MOUNTINFO=$T/mountinfo SUDO=$T/sudo SUDO_LOG=$T/sudo.log NEXT_ID=$T/nextid
-echo 100 > "$NEXT_ID"; : > "$MOUNTINFO"; : > "$SUDO_LOG"
-cat > "$SUDO" <<'STUB'
-#!/usr/bin/env bash
-echo "$*" >> "$SUDO_LOG"
-args=("$@")
-for i in "${!args[@]}"; do
-  case ${args[$i]} in
-  mount) [ "${STUB_MOUNT_FAIL:-0}" = 1 ] && exit 32
-         mnt=""; for j in "${!args[@]}"; do [ "${args[$j]}" = 127.0.0.1 ] && mnt=${args[$((j+1))]}; done
-         id=$(cat "$NEXT_ID"); echo $((id + 1)) > "$NEXT_ID"
-         echo "$id 29 0:${id} / $mnt rw - 9p 127.0.0.1 rw" >> "$MOUNTINFO"
-         [ "${STUB_MOUNT_TWICE:-0}" = 1 ] && echo "$((id+500)) 29 0:$((id+500)) / $mnt rw - 9p 127.0.0.1 rw" >> "$MOUNTINFO"
-         exit 0;;
-  umount) lazy=0; for a in "${args[@]}"; do [ "$a" = -l ] && lazy=1; done
-          [ "${STUB_UMOUNT_FAIL:-0}" = 1 ] && [ $lazy = 0 ] && exit 32
-          mnt=${args[-1]}; grep -v " $mnt rw " "$MOUNTINFO" > "$MOUNTINFO.n"; mv "$MOUNTINFO.n" "$MOUNTINFO"; exit 0;;
-  esac
-done
-exit 0
-STUB
-chmod +x "$SUDO"
+export E9P_TEST_STUBS=1
+export MOUNTINFO=$T/mountinfo SUDO=$ROOT/tests/stub_sudo.sh STUB_LOG=$T/sudo.log STUB_NEXT_ID=$T/nextid
+SUDO_LOG=$STUB_LOG
+echo 100 > "$STUB_NEXT_ID"; : > "$MOUNTINFO"; : > "$SUDO_LOG"
 sudo_calls() { grep -c "$1" "$SUDO_LOG"; }
-reset_world() { : > "$MOUNTINFO"; : > "$SUDO_LOG"; unset STUB_MOUNT_FAIL STUB_UMOUNT_FAIL STUB_MOUNT_TWICE; }
+reset_world() { : > "$MOUNTINFO"; : > "$SUDO_LOG"
+                unset STUB_MOUNT_FAIL STUB_UMOUNT_FAIL STUB_MOUNT_TWICE STUB_UMOUNT_ALWAYS_FAIL STUB_DESCENDANT; }
 
 say() { LASTSAY="${LASTSAY:-}$*"$'\n'; }
 # shellcheck source=tests/lib_mount_owner.sh
@@ -67,7 +50,7 @@ reset_world
 domount; want "acquire ok" "$?" 0
 want "identity registered" "$(mi_identity "$MNT")" "100:0:100:9p"
 release_mount "$MNT"; want "release ok" "$?" 0
-want "mount gone" "$(mi_entries "$MNT" | wc -l)" 0
+want "mount gone" "$(mi_count "$MNT")" 0
 want "umount was called once" "$(sudo_calls umount)" 1
 cleanup_mounts; want "second cleanup is a no-op" "$(sudo_calls umount)" 1
 
@@ -108,7 +91,7 @@ STUB_UMOUNT_FAIL=1; export STUB_UMOUNT_FAIL
 release_mount "$MNT"; want "umount failure reported" "$?" 1
 cleanup_mounts
 want "forced/lazy used after the normal attempt failed" "$(sudo_calls 'umount -f -l')" 1
-want "mount removed by the recovery" "$(mi_entries "$MNT" | wc -l)" 0
+want "mount removed by the recovery" "$(mi_count "$MNT")" 0
 unset STUB_UMOUNT_FAIL
 
 # 7. ambiguous result (two mounts appear): not registered, never unmounted
@@ -164,6 +147,90 @@ srv_log 4096 4096 4096; msize_collect "$LOGF" "$(mline 4096)" 8192
 msize_check; want "wire request different from the mount option fails" "$?" 1
 srv_log 8192 8192 8192; msize_collect "$LOGF" "$(mline 8192)" 8192
 msize_check; want "default profile consistent" "$?" 0
+
+# ---- M002-D: unreadable mountinfo, descendants, directories, descendants of
+# ---- child processes, signals by identity
+GOOD_MI=$MOUNTINFO
+reset_world; OWNED_MNT=(); OWNED_ORDER=()
+MOUNTINFO=$T/does-not-exist domount; want "unreadable mountinfo before mounting: refused" "$?" 2
+want "and the mount command was never run" "$(sudo_calls mount)" 0
+mount_busy "$MNT"; want "mount_busy on a readable empty file: free" "$?" 1
+MOUNTINFO=$T/nope mount_busy "$MNT"; want "mount_busy on an unreadable file is an error, not 'free'" "$?" 2
+MOUNTINFO=$T/nope mi_count "$MNT" >/dev/null; want "mi_count on an unreadable file is an error" "$?" 2
+
+# unreadable right after our own mount: not registered, not unmounted
+reset_world; OWNED_MNT=(); OWNED_ORDER=()
+mount_then_lose() { "$SUDO" timeout -k 2 30 mount -t 9p 127.0.0.1 "$MNT" -o x; mv "$GOOD_MI" "$GOOD_MI.hidden"; }
+acquire_mount "$MNT" mount_then_lose; want "mountinfo lost after mounting: ownership unknown" "$?" 2
+want "nothing registered" "${#OWNED_ORDER[@]}" 0
+cleanup_mounts; want "and nothing unmounted" "$(sudo_calls umount)" 0
+mv "$GOOD_MI.hidden" "$GOOD_MI"
+
+# unreadable before the umount: keep the registry, touch nothing
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); domount
+MOUNTINFO=$T/nope release_mount "$MNT"; want "release with unreadable mountinfo refused" "$?" 3
+MOUNTINFO=$T/nope force_release_mount "$MNT"; want "force with unreadable mountinfo refused" "$?" 3
+want "no umount issued" "$(sudo_calls umount)" 0
+want "still registered" "${#OWNED_ORDER[@]}" 1
+release_mount "$MNT"; want "and released normally once readable again" "$?" 0
+
+# a mount below ours that is not ours: refuse every kind of umount
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); STUB_DESCENDANT=1; export STUB_DESCENDANT
+domount; want "mount with an independent mount below it is acquired" "$?" 0
+release_mount "$MNT"; want "plain umount refused: descendant mount" "$?" 3
+force_release_mount "$MNT"; want "lazy umount refused: descendant mount" "$?" 3
+want "no umount at all" "$(sudo_calls umount)" 0
+cleanup_mounts; want "cleanup reports the residue (count)" "$?" 1
+want "and still no umount" "$(sudo_calls umount)" 0
+unset STUB_DESCENDANT
+
+# ambiguous: the path is mounted but not by us; and a stacked second mount
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); domount
+echo "888 29 0:888 / $MNT rw - tmpfs none rw" >> "$MOUNTINFO"
+release_mount "$MNT"; want "stacked mount at our path: refused" "$?" 3
+want "no umount for a stacked path" "$(sudo_calls umount)" 0
+
+# cleanup failure is visible: every umount fails -> residue count
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); STUB_UMOUNT_ALWAYS_FAIL=1; export STUB_UMOUNT_ALWAYS_FAIL
+domount; cleanup_mounts; want "failed umounts leave a residue" "$?" 1
+unset STUB_UMOUNT_ALWAYS_FAIL
+cleanup_mounts; want "and a later cleanup removes it" "$?" 0
+
+# directories we create
+reset_world; OWNED_DIRS=()
+acquire_dir "$T/newdir"; want "acquire_dir creates" "$?" 0
+[ -d "$T/newdir" ] && t_ok || t_bad "directory not created"
+acquire_dir "$T"; want "an existing directory is not acquired" "${#OWNED_DIRS[@]}" 1
+touch "$T/newdir/file"; release_dirs >/dev/null; want "a non-empty directory is reported, not removed" "$?" 1
+[ -d "$T/newdir" ] && t_ok || t_bad "non-empty directory removed"
+rm "$T/newdir/file"; OWNED_DIRS=("$T/newdir"); release_dirs; want "an empty owned directory is removed" "$?" 0
+[ -d "$T/newdir" ] && t_bad "owned directory not removed" || t_ok
+OWNED_DIRS=("$MNT"); echo "50 29 0:50 / $MNT rw - 9p x rw" > "$MOUNTINFO"; release_dirs >/dev/null
+want "a directory with a mount is never removed" "$?" 1
+
+# children: descendants are reaped, signals go only to the recorded process
+bash -c 'bash -c "trap \"\" TERM; exec sleep 60" & wait' & CP=$!
+sleep 0.4; child_register REF "$CP"
+DESC=$(descendant_refs "$CP")
+[ -n "$DESC" ] && t_ok || t_bad "descendant not found"
+reap_child "$REF" 1 >/dev/null; want "tree reaped" "$?" 0
+for d in $DESC; do child_alive "$d" && t_bad "descendant $d survived" || t_ok; done
+{ wait "$CP"; } 2>/dev/null
+sleep 60 & HOLD_PID=$!
+signal_child "${HOLD_PID}:1" KILL; want "signal_child with a stale identity does nothing" "$?" 1
+kill -0 "$HOLD_PID" 2>/dev/null; want "the live process is untouched" "$?" 0
+kill "$HOLD_PID"; { wait "$HOLD_PID"; } 2>/dev/null; HOLD_PID=""
+track_child 99999999; want "tracking a process that does not exist fails" "$?" 1
+
+# test hooks are refused in a real run
+out=$(env -u E9P_TEST_STUBS SUDO=/bin/true "$ROOT/tests/mount_smoke.sh" 2>&1); rc=$?
+want "mount_smoke refuses SUDO overrides without E9P_TEST_STUBS" "$rc" 2
+[[ $out == *"test hooks"* ]] && t_ok || t_bad "hook refusal message: $out"
+out=$(env -u E9P_TEST_STUBS MOUNTINFO=/tmp/x "$ROOT/tests/mount_admission.sh" 2>&1); rc=$?
+want "mount_admission refuses MOUNTINFO overrides" "$rc" 2
+out=$(env -u E9P_TEST_STUBS PROBE_PREFIX=sudo "$ROOT/tests/mount_smoke.sh" 2>&1); rc=$?
+want "a PROBE_PREFIX from the environment is refused" "$rc" 2
+reset_world
 
 # ---- 11. the scripts themselves abort before touching anything ------------
 SMOKE=$ROOT/tests/mount_smoke.sh; ADM=$ROOT/tests/mount_admission.sh
