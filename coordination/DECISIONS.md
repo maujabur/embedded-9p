@@ -19,3 +19,6 @@ Approved by 00i: all agents may commit and push their scoped contributions. GitH
 ## D005 — M002-C-R disposition, narrow closure mission (2026-12-14)
 
 005 accepts the independent review at b926d12af424bb803df2632790adfe8765c9e99c: R3 resolved, but M002 still not accepted. Require R4 simultaneous setup/send deadlines, R1 owned mount lifecycle including recovery F and cleanup failure, and R2 correct classification of observed errno/probe failures before any Linux privileged run. Dispatch M002-D narrowly to Primo 002. Deferred nonblocking issues remain deferred with rationale; no architecture reset. Previously conditional 00i authority is NOT an execution release; exact scope confirmation and explicit 005 release are required after independent closure review. ESP-IDF remains on hold.
+
+## D006 — Parallel scoped implementation (2026-12-14)
+M002-D-R closes R3/R4, leaves R1/R2 test harness blockers. Allow build-only ESP-IDF integration in parallel with harness corrections, on separate branches/worktrees. No shared code edits or main publication by implementers; 005 reviews and coordinates integration. Linux privileged validation remains blocked; hardware release separately gated. SDK 5.5.6 reference, 6.0.2 compatibility. No ModemManager changes absent evidence.
