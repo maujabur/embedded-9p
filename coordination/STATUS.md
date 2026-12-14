@@ -2,7 +2,8 @@
 
 As of 2026-12-14. Maintainer: 005.
 
-- M001 conditionally accepted following [independent review](audits/20261214-1344_codex_m001-review.md); implementation d92646fb789e968cf812e20f6bab915f9c4c9432. Independent host tests passed; CI run 49291231039 succeeded on report commit ccba4cf with same sources/tests.
-- Active dispatch: [M002 — transport corrections](missions/20261214_005_M002-transport-corrections.md), Primo 002 / Kiro CLI. Includes scoped M001-R follow-up before interface freeze.
-- Linux v9fs post-M001/M002 validation pending separate 00i authorization. Xtensa/runtime stack measurement pending embedded acceptance.
-- Primo 003 on hold. No production or untrusted-network approval.
+- M001 conditionally accepted; follow-up included in M002.
+- M002 implementation 8c1ba2645e208d29f2fe357175b0e8e1936458e0; [execution report](reports/20261214-1430_kiro-002_m002-transport-corrections.md), report commit e1a0342392339e523b493cf3d4b4cc618fd0385c. CI success reported by executor, independent verification pending.
+- Active dispatch: [M002-R independent review](missions/20261214-1531_005_M002-review.md), Codex CLI. M002 acceptance pending.
+- Linux mount validation pending review and separate 00i authorization. Primo 003 on hold; Xtensa and runtime stack measurement pending embedded acceptance.
+- No production or untrusted-network approval.
