@@ -516,7 +516,7 @@ static void log_exchange(const e9p_tcp_server *s, const conn *c)
     peer_str(&c->peer, ps, sizeof ps);
     rt = c->rx[4];
     tt = c->tx[4];
-    if (rt == 100 && tt == 101 && c->rx_need >= 11 && c->tx_len >= 11) {
+    if (rt == 100 && tt == 101 && c->tx_len >= 11) { /* Rversion implies a valid Tversion */
         /* Tversion/Rversion: the two msize values that were really on the
          * wire (client request, value accepted by the core). Experiment
          * scripts read these; do not reformat (tests/lib_msize.sh). */
