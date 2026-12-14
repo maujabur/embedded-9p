@@ -12,11 +12,14 @@
 #
 # Needs sudo for: ip netns, ip link, tc, mount, umount, modprobe. Run it only
 # with the owner's approval. Scenarios (see docs/linux-mount.md):
-#   S1  client vanished, idle connection      -> server keepalive
-#   S2  client vanished, reply left unacked   -> keepalive does not apply
-#   S3  server vanished, request in flight    -> client side, outage then heal
+#   S1  client vanished, connection truly idle (Send-Q 0) -> server keepalive
+#   S2  client vanished, reply left unacked -> retransmission; with and without
+#       TCP_USER_TIMEOUT (the run without it can take ~15 min: CAP_LONG)
+#   S3  network lost for 10 s / 60 s with a request in flight, then healed
 #   S4  idle connection, outage, heal
 #   S5  server frozen (SIGSTOP), TCP up
+#   S6  network lost for good with a client request in flight: client side
+#       (CAP_LONG)
 #
 #   tests/netns_silent_loss.sh [-s "S1 S2 ..."]   env: CAP (s), OUTAGES, FREEZE_S
 set -u
@@ -27,9 +30,10 @@ BIN=$ROOT/build/plain/e9p_synth_server
 NS_C=e9p-cli; NS_S=e9p-srv; IF_C=e9p-c; IF_S=e9p-s
 IP_C=10.99.0.1; IP_S=10.99.0.2
 CAP=${CAP:-100}            # seconds to wait for a detection before giving up
+CAP_LONG=${CAP_LONG:-1200} # for cases governed by tcp_retries2
 OUTAGES=${OUTAGES:-"10 60"}
 FREEZE_S=${FREEZE_S:-60}
-SCEN="S1 S2 S3 S4 S5"
+SCEN="S1 S2 S3 S4 S5 S6"
 while getopts "s:" o; do case $o in s) SCEN=$OPTARG;; *) exit 2;; esac; done
 
 mkdir -p "$OUT"; : > "$OUT/results.txt"
@@ -48,22 +52,45 @@ loss_on() {
   case $1 in both|srv) sudo ip netns exec $NS_S tc qdisc replace dev $IF_S root netem loss 100% ;; esac
 }
 srv_pid() { cat "$OUT/srv.pid" 2>/dev/null; }
+WRAP=""
+# sudo suspends itself when its child is stopped; resume the wrappers too
+cont_all() { local p; p=$(srv_pid); [ -n "$p" ] && kill -CONT "$p" 2>/dev/null
+             [ -n "$WRAP" ] && sudo kill -CONT -- "-$WRAP" 2>/dev/null; return 0; }
+# one-line TCP state of the 9P connection, seen from a namespace
+sock() { # $1 = netns
+  sudo ip netns exec "$1" ss -tnoi state established "( sport = :$PORT or dport = :$PORT )" 2>/dev/null |
+    awk 'NR>1' | tr -s ' \t\n' ' ' | grep -oE '^[0-9]+ [0-9]+ |timer:\([^)]*\)|backoff:[0-9]+|unacked:[0-9]+|retrans:[0-9/]+' | tr '\n' ' '
+}
+log_sock() { say "TCP   $1: server[Recv-Q Send-Q ...]=$(sock $NS_S)| client=$(sock $NS_C)"; }
+# wait until the server's Send-Q is 0, i.e. nothing is in flight
+wait_quiet() { for _ in $(seq 50); do [ "$(sock $NS_S | awk '{print $2}')" = 0 ] && return 0; sleep 0.1; done; return 1; }
 start_server() { # args: extra server options
-  rm -f "$OUT/srv.pid"; : > "$OUT/server.log"
-  sudo ip netns exec $NS_S sudo -u "$(id -un)" bash -c \
+  rm -f "$OUT/srv.pid"
+  [ -s "$OUT/server.log" ] && { echo "---- next server"; } >> "$OUT/server.log"
+  cat "$OUT/server.log" >> "$OUT/server-all.log" 2>/dev/null; : > "$OUT/server.log"
+  # setsid: own session and process group. Without it, SIGSTOP on the server
+  # makes the intermediate sudo suspend its whole process group, this script
+  # included (observed in the first run).
+  setsid sudo ip netns exec $NS_S sudo -u "$(id -un)" bash -c \
     "echo \$\$ > '$OUT/srv.pid'; exec '$BIN' --bind $IP_S --port $PORT --msize 4096 --conns 1 --waiting 1 -v $* 2> '$OUT/server.log'" &
+  WRAP=$!   # session/process-group leader of the sudo wrappers
   for _ in $(seq 50); do grep -q listening "$OUT/server.log" 2>/dev/null && return 0; sleep 0.1; done
   return 1
 }
 stop_server() {
   local p; p=$(srv_pid)
-  [ -n "$p" ] && { kill -CONT "$p" 2>/dev/null; kill "$p" 2>/dev/null
+  cont_all
+  [ -n "$p" ] && { kill "$p" 2>/dev/null
                    for _ in $(seq 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
                    kill -9 "$p" 2>/dev/null; }
-  rm -f "$OUT/srv.pid"; wait 2>/dev/null
+  rm -f "$OUT/srv.pid"
+  [ -n "$WRAP" ] && { sudo kill -CONT -- "-$WRAP" 2>/dev/null; for _ in $(seq 30); do kill -0 "$WRAP" 2>/dev/null || break; sleep 0.1; done; }
+  WRAP=""
 }
 do_mount() {
-  sudo ip netns exec $NS_C timeout 30 mount -t 9p $IP_S "$MNT" \
+  # nsenter --net joins ONLY the network namespace. `ip netns exec` would also
+  # create a private mount namespace and the mount would never reach the host.
+  sudo nsenter --net=/run/netns/$NS_C timeout 30 mount -t 9p $IP_S "$MNT" \
     -o "trans=tcp,port=$PORT,version=9p2000,cache=none,msize=4096" &&
   grep -q " $MNT 9p " /proc/mounts
 }
@@ -73,6 +100,7 @@ do_umount() { # normal first, forced/lazy only to recover
 }
 cleanup() {
   loss_off; do_umount; stop_server
+  cat "$OUT/server.log" >> "$OUT/server-all.log" 2>/dev/null
   if [ $NS_MADE = 1 ]; then sudo ip netns del $NS_C 2>/dev/null; sudo ip netns del $NS_S 2>/dev/null; fi
 }
 trap cleanup EXIT
@@ -121,22 +149,44 @@ S1)
     say "== S1 client vanished, idle connection; server keepalive idle,interval,count = $ka"
     fresh --keepalive "$ka" || continue
     cat "$MNT/version" >/dev/null
+    sleep 1; wait_quiet || say "INFO  connection not quiet before the cut"
+    log_sock "S1 before cut"
     t0=$(now_ms); loss_on both
+    sleep 3; log_sock "S1 3 s after cut"
     d=$(wait_server_close "$t0" "$CAP")
+    log_sock "S1 at detection"
+    say "INFO  S1 server log at close: $(grep ' close ' "$OUT/server.log" | tail -n 1)"
     say "RESULT S1 keepalive=$ka: server closed the connection after: ${d} ms (calculated idle+interval*count: $(( ${ka%%,*} + $(echo "$ka" | cut -d, -f2) * ${ka##*,} )) s)"
     loss_off; do_umount
   done ;;
 S2)
-  for ut in 0 15000; do
+  for ut in ${S2_UT:-0 15000}; do
     say "== S2 reply left unacked (server->client direction dropped); user-timeout=${ut} ms"
     fresh --keepalive 5,2,3 --user-timeout "$ut" || continue
     cat "$MNT/version" >/dev/null
+    sleep 1; wait_quiet
+    cap=$CAP; [ "$ut" = 0 ] && cap=$CAP_LONG
+    rm -f "$OUT/s2.rc" "$OUT/s2.t" "$OUT/s2.out"
     loss_on srv
     t0=$(now_ms)
-    ( timeout $((CAP+20)) cat "$MNT/version" >/dev/null 2>&1 ) &
-    d=$(wait_server_close "$t0" "$CAP")
-    say "RESULT S2 user-timeout=$ut: server closed the connection after: ${d} ms (cap ${CAP} s)"
-    loss_off; wait 2>/dev/null; do_umount
+    ( cat "$MNT/version" > "$OUT/s2.out" 2>&1; r=$?; now_ms > "$OUT/s2.t"; echo $r > "$OUT/s2.rc" ) &
+    s2p=$!
+    sleep 3; log_sock "S2 ut=$ut 3 s after cut"
+    d=$(wait_server_close "$t0" "$cap")
+    log_sock "S2 ut=$ut at detection"
+    say "RESULT S2 user-timeout=$ut: server closed the connection after: ${d} ms (cap ${cap} s)"
+    say "INFO  S2 server log at close: $(grep ' close ' "$OUT/server.log" | tail -n 1)"
+    say "INFO  S2 client request still pending at server close: $([ -e "$OUT/s2.rc" ] && echo "no, it failed $(( $(cat "$OUT/s2.t") - t0 )) ms after the cut, rc=$(cat "$OUT/s2.rc")" || echo yes)"
+    pending=1; [ -e "$OUT/s2.rc" ] && pending=0
+    th=$(now_ms); loss_off
+    for _ in $(seq 600); do [ -e "$OUT/s2.rc" ] && break; sleep 0.1; done
+    if [ $pending = 1 ] && [ -e "$OUT/s2.rc" ]; then
+      say "RESULT S2 user-timeout=$ut: pending client request ended $(( $(cat "$OUT/s2.t") - th )) ms after the network healed, rc=$(cat "$OUT/s2.rc") '$(tr '\n' ' ' < "$OUT/s2.out")'"
+    else say "INFO  S2 client request after heal: rc=$(cat "$OUT/s2.rc" 2>/dev/null || echo pending) '$(tr '\n' ' ' < "$OUT/s2.out")'"; fi
+    t1=$(now_ms); r=$(timeout 30 cat "$MNT/version" 2>&1); rc=$?
+    say "INFO  S2 next request on the same mount: rc=$rc in $(( $(now_ms) - t1 )) ms '$r'"
+    kill "$s2p" 2>/dev/null
+    t1=$(now_ms); do_umount; say "INFO  S2 umount took $(( $(now_ms) - t1 )) ms"
   done ;;
 S3)
   for out in $OUTAGES; do
@@ -146,8 +196,10 @@ S3)
     rm -f "$OUT/s3.done"
     loss_on both
     t0=$(now_ms)
-    ( cat "$MNT/version" > "$OUT/s3.out" 2>&1; echo $? > "$OUT/s3.rc"; now_ms > "$OUT/s3.done" ) &
-    sleep "$out"
+    ( cat "$MNT/version" > "$OUT/s3.out" 2>&1; echo $? > "$OUT/s3.rc"; now_ms > "$OUT/s3.tmp"; mv "$OUT/s3.tmp" "$OUT/s3.done" ) &
+    s3p=$!
+    sleep 3; log_sock "S3 outage=${out}s 3 s in"
+    sleep $(( out - 3 )); log_sock "S3 outage=${out}s at heal"
     if [ -e "$OUT/s3.done" ]; then say "RESULT S3 outage=${out}s: request FAILED/finished during the outage after $(( $(cat "$OUT/s3.done") - t0 )) ms rc=$(cat "$OUT/s3.rc")"
     else
       th=$(now_ms); loss_off
@@ -156,7 +208,7 @@ S3)
         say "RESULT S3 outage=${out}s: still blocked at heal; completed $(( $(cat "$OUT/s3.done") - th )) ms after the network healed, rc=$(cat "$OUT/s3.rc") out='$(tr '\n' ' ' < "$OUT/s3.out")'"
       else say "RESULT S3 outage=${out}s: not completed within ${CAP}s after heal"; fi
     fi
-    loss_off; wait 2>/dev/null; do_umount
+    loss_off; kill "$s3p" 2>/dev/null; do_umount
   done ;;
 S4)
   say "== S4 idle mount, 20 s outage with no traffic, then heal"
@@ -172,14 +224,41 @@ S5)
   cat "$MNT/version" >/dev/null
   p=$(srv_pid); kill -STOP "$p"
   rm -f "$OUT/s5.done"; t0=$(now_ms)
-  ( cat "$MNT/version" > "$OUT/s5.out" 2>&1; echo $? > "$OUT/s5.rc"; now_ms > "$OUT/s5.done" ) &
-  sleep "$FREEZE_S"
+  ( cat "$MNT/version" > "$OUT/s5.out" 2>&1; echo $? > "$OUT/s5.rc"; now_ms > "$OUT/s5.tmp"; mv "$OUT/s5.tmp" "$OUT/s5.done" ) &
+  sleep 3; log_sock "S5 3 s into the freeze"
+  sleep $(( FREEZE_S - 3 )); log_sock "S5 at end of freeze"
   [ -e "$OUT/s5.done" ] && say "RESULT S5: request ended while frozen after $(( $(cat "$OUT/s5.done") - t0 )) ms" \
                         || say "RESULT S5: request still blocked after ${FREEZE_S} s; server-side close seen: $(server_close_ms "$t0" | grep -c .)"
-  th=$(now_ms); kill -CONT "$p"
+  th=$(now_ms); cont_all
   for _ in $(seq 100); do [ -e "$OUT/s5.done" ] && break; sleep 0.1; done
   say "RESULT S5: completed $(( $(cat "$OUT/s5.done" 2>/dev/null || now_ms) - th )) ms after SIGCONT, rc=$(cat "$OUT/s5.rc" 2>/dev/null)"
-  wait 2>/dev/null; do_umount ;;
+  do_umount ;;
+S6)
+  say "== S6 network lost for good while a client request is in flight (client-side detection)"
+  fresh --keepalive 5,2,3 || continue
+  cat "$MNT/version" >/dev/null
+  sleep 1; wait_quiet
+  rm -f "$OUT/s6.done"
+  loss_on both
+  t0=$(now_ms)
+  ( cat "$MNT/version" > "$OUT/s6.out" 2>&1; echo $? > "$OUT/s6.rc"; now_ms > "$OUT/s6.tmp"; mv "$OUT/s6.tmp" "$OUT/s6.done" ) &
+  s6p=$!
+  sleep 3; log_sock "S6 3 s after cut"
+  ds=$(wait_server_close "$t0" 60)
+  say "INFO  S6 server log at close: $(grep ' close ' "$OUT/server.log" | tail -n 1)"
+  say "RESULT S6: server side (keepalive 5,2,3, nothing unacked on its side) closed after: ${ds} ms"
+  end=$(( $(now_ms) + CAP_LONG * 1000 ))
+  while [ ! -e "$OUT/s6.done" ] && [ "$(now_ms)" -lt "$end" ]; do sleep 1; done
+  log_sock "S6 at client detection"
+  if [ -e "$OUT/s6.done" ]; then
+    say "RESULT S6: client request failed $(( $(cat "$OUT/s6.done") - t0 )) ms after the cut, rc=$(cat "$OUT/s6.rc"): $(tr '\n' ' ' < "$OUT/s6.out")"
+  else say "RESULT S6: client request still blocked after ${CAP_LONG} s"; fi
+  r=$(timeout 20 ls "$MNT" 2>&1); say "INFO  S6 ls afterwards: rc=$? '$r'"
+  loss_off
+  t1=$(now_ms); do_umount; say "INFO  S6 umount took $(( $(now_ms) - t1 )) ms"
+  kill "$s6p" 2>/dev/null
+  t1=$(now_ms); do_mount && cat "$MNT/version" >/dev/null && say "RESULT S6: remount + read after heal ok in $(( $(now_ms) - t1 )) ms" || say "RESULT S6: remount failed"
+  do_umount ;;
 esac
 done
 say "== done"
