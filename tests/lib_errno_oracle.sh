@@ -14,7 +14,8 @@
 #
 # expect_errno DESC STAGE ERRNO RERROR PROBE_ARG...
 # observe_errno DESC RERROR PROBE_ARG...
-#   RERROR is "T<type>:<text>" (for example "118:Invalid argument"), or "-"
+#   RERROR is "<type>:<text>" (for example "118:Invalid argument"; "*:text" for any
+#   request type), or "-"
 #   to say that the kernel may legitimately refuse before asking the server.
 #   Anything else needs LOG: a missing or unreadable log is a FAILURE, never a
 #   skipped check.
@@ -48,9 +49,9 @@ bounded() { timeout -k 2 "${BOUND:-15}" "$@"; }
 # "size=N sha=H" for one path; non-zero if ANY step failed.
 snapshot() {
   local sz sum
-  sz=$(bounded stat -c %s -- "$1" 2>/dev/null) || return 1
+  sz=$(bounded stat -c 'size=%s mode=%a' -- "$1" 2>/dev/null) || return 1
   sum=$(bounded sha256sum -- "$1" 2>/dev/null) || return 1
-  printf 'size=%s sha=%s' "$sz" "${sum%% *}"
+  printf '%s sha=%s' "$sz" "${sum%% *}"
 }
 
 # Fills ST_<n> for every path; returns 1 and sets ORACLE_WHY on failure.
@@ -105,16 +106,18 @@ parse_probe() {
 
 # window evidence: rerror_in_window N0 N1 "T:text"
 rerror_in_window() {
-  local n0=$1 n1=$2 spec=$3 t text
+  local n0=$1 n1=$2 spec=$3 t text pat
   [ "$spec" = "-" ] && return 0
   if [ -z "${LOG:-}" ] || [ ! -r "$LOG" ]; then
     ORACLE_WHY="server log required for Rerror evidence but not readable (LOG='${LOG:-}')"; return 1
   fi
   t=${spec%%:*}; text=${spec#*:}
-  case $t in ''|*[!0-9]*) ORACLE_WHY="bad RERROR spec '$spec' (want T:text)"; return 1;; esac
+  case $t in '*') pat="-> Rerror \"$text\"";;          # any request type
+             ''|*[!0-9]*) ORACLE_WHY="bad RERROR spec '$spec' (want T:text or *:text)"; return 1;;
+             *) pat=" T$t -> Rerror \"$text\"";; esac
   # (an empty window must stay empty: sed prints line n0+1 for a range "N,M"
   # with M < N)
-  if [ "$n1" -le "$n0" ] || ! sed -n "$((n0 + 1)),${n1}p" "$LOG" | grep -qF " T$t -> Rerror \"$text\""; then
+  if [ "$n1" -le "$n0" ] || ! sed -n "$((n0 + 1)),${n1}p" "$LOG" | grep -qF -- "$pat"; then
     ORACLE_WHY="the server logged no 'T$t -> Rerror \"$text\"' during the probe"; return 1
   fi
 }

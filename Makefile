@@ -59,12 +59,13 @@ $(BUILD)/errno_probe: tests/errno_probe.c
 $(BUILD)/test_%: tests/test_%.c $(BUILD)/libe9p.a
 	$(CC) $(CFLAGS) $(WARN) -Wno-missing-prototypes $(INC) $< $(BUILD)/libe9p.a -o $@
 
-test: $(BUILD)/test_codec $(BUILD)/test_core $(BUILD)/test_tcp $(BUILD)/test_tcp_faults $(BUILD)/errno_probe
+test: $(BUILD)/test_codec $(BUILD)/test_core $(BUILD)/test_tcp $(BUILD)/test_tcp_faults $(BUILD)/errno_probe $(BUILD)/e9p_synth_server
 	$(BUILD)/test_codec
 	$(BUILD)/test_core
 	$(BUILD)/test_tcp
 	$(BUILD)/test_tcp_faults
 	tests/test_errno_oracle.sh $(BUILD)/errno_probe
+	tests/test_script_guards.sh $(BUILD)
 
 size:
 	@mkdir -p $(BUILD)

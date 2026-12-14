@@ -39,6 +39,8 @@ while getopts "s:" o; do case $o in s) SCEN=$OPTARG;; *) exit 2;; esac; done
 mkdir -p "$OUT"; : > "$OUT/results.txt"
 say() { printf '%s\n' "$*" | tee -a "$OUT/results.txt"; }
 . "$ROOT/tests/lib_env.sh"
+SUDO=${SUDO:-sudo}
+. "$ROOT/tests/lib_mount_owner.sh"
 say "== environment"
 record_env
 say "server: $BIN (arguments per scenario, see the log); netem/tc: $(tc -V 2>&1 | head -n 1); ip: $(ip -V 2>&1 | head -n 1)"
@@ -94,33 +96,43 @@ stop_server() {
 do_mount() {
   # nsenter --net joins ONLY the network namespace. `ip netns exec` would also
   # create a private mount namespace and the mount would never reach the host.
-  sudo nsenter --net=/run/netns/$NS_C timeout 30 mount -t 9p $IP_S "$MNT" \
-    -o "trans=tcp,port=$PORT,version=9p2000,cache=none,msize=4096" &&
-  grep -q " $MNT 9p " /proc/mounts
+  # Ownership: the mount is registered (identity from mountinfo) only after it
+  # succeeded, and only that identity is ever unmounted (lib_mount_owner.sh).
+  acquire_mount "$MNT" sudo nsenter --net=/run/netns/$NS_C timeout 30 mount -t 9p $IP_S "$MNT" \
+    -o "trans=tcp,port=$PORT,version=9p2000,cache=none,msize=4096"
 }
-do_umount() { # normal first, forced/lazy only to recover
-  grep -q " $MNT 9p " /proc/mounts || return 0
-  timeout 20 sudo umount "$MNT" 2>/dev/null || sudo umount -f -l "$MNT" 2>/dev/null
+do_umount() { # normal first, forced/lazy only to recover, both on OUR mount only
+  release_mount "$MNT"; local rc=$?
+  [ "$rc" = 1 ] && { force_release_mount "$MNT"; rc=$?; }
+  return "$rc"
 }
+# Installed only after the namespaces below exist: until then there is nothing
+# of ours to clean, and the namespace/tc/umount steps must never reach objects
+# of the same name that belong to somebody else.
 cleanup() {
-  loss_off; do_umount; stop_server
+  [ "$NS_MADE" = 1 ] && loss_off
+  cleanup_mounts
+  stop_server
   cat "$OUT/server.log" >> "$OUT/server-all.log" 2>/dev/null
-  if [ $NS_MADE = 1 ]; then sudo ip netns del $NS_C 2>/dev/null; sudo ip netns del $NS_S 2>/dev/null; fi
+  if [ "$NS_MADE" = 1 ]; then sudo ip netns del $NS_C 2>/dev/null; sudo ip netns del $NS_S 2>/dev/null; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
 
 # --- preconditions
 ip netns list | grep -qE "^($NS_C|$NS_S)\b" && { echo "namespace $NS_C/$NS_S already exists"; exit 1; }
-grep -q " $MNT " /proc/mounts && { echo "$MNT is a mount point"; exit 1; }
+mount_busy "$MNT" && { echo "ABORT: $MNT is a mount point (not ours): nothing touched"; exit 1; }
 [ -d "$MNT" ] && [ -n "$(ls -A "$MNT" 2>/dev/null)" ] && { echo "$MNT not empty"; exit 1; }
 make -C "$ROOT" BUILD=build/plain CFLAGS="-O2 -g" server >/dev/null || exit 1
-sudo modprobe 9pnet_fd && sudo modprobe 9p || exit 1
-sudo mkdir -p "$MNT"
+sudo modprobe 9pnet_fd || exit 1
+sudo modprobe 9p || exit 1
+[ -d "$MNT" ] || sudo mkdir "$MNT" || exit 1
 
-# --- topology
+# --- topology: from the first successful "ip netns add" the trap exists, and
+# each namespace is deleted only if THIS run created it.
+sudo ip netns add $NS_C || exit 1
 NS_MADE=1
-sudo ip netns add $NS_C && sudo ip netns add $NS_S || exit 1
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+sudo ip netns add $NS_S || exit 1
 sudo ip link add $IF_C type veth peer name $IF_S || exit 1
 sudo ip link set $IF_C netns $NS_C && sudo ip link set $IF_S netns $NS_S || exit 1
 sudo ip -n $NS_C addr add $IP_C/24 dev $IF_C; sudo ip -n $NS_C link set $IF_C up; sudo ip -n $NS_C link set lo up

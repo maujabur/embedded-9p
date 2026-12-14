@@ -21,6 +21,7 @@ msize_collect() {
   M_WIRE_ACC=$(printf '%s\n' "$ver" | sed -n 's/.*Rversion msize=\([0-9]*\)/\1/p')
   M_DESC="client_requested_msize=${M_REQ:-unknown} server_max_msize=${M_SRV:-unknown} wire_tversion=${M_WIRE_REQ:-unknown} wire_rversion=${M_WIRE_ACC:-unknown} negotiated_msize=${M_NEG:-unknown}"
 }
+# shellcheck disable=SC2034  # MSIZE_WHY is read by the caller
 msize_check() {
   local v min
   for v in "$M_REQ" "$M_SRV" "$M_WIRE_REQ" "$M_WIRE_ACC" "$M_NEG"; do

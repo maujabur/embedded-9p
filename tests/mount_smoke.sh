@@ -31,12 +31,8 @@
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-. "$ROOT/tests/lib_errno_oracle.sh"
-. "$ROOT/tests/lib_env.sh"
 PORT=${PORT:-5640}
 MNT=${MNT:-/mnt/e9p}
-OUT=${OUT:-$ROOT/build/mount-run}
-BIN=$ROOT/build/plain/e9p_synth_server
 EXTRA=""
 PHASE=functional
 MSIZE=${MSIZE:-8192}
@@ -44,81 +40,113 @@ SERVER_ARGS=${SERVER_ARGS:-"--conns 4 --waiting 1 --grace-ms 3000"}
 while getopts "o:p:" o; do case $o in o) EXTRA=",$OPTARG";; p) PHASE=$OPTARG;; *) exit 2;; esac; done
 case $PHASE in functional|recovery|length|m002) ;; *) echo "bad phase"; exit 2;; esac
 
+# Test hooks (unprivileged tests/test_script_guards.sh drives these).
+SUDO=${SUDO:-sudo}
+MOUNTINFO=${MOUNTINFO:-/proc/self/mountinfo}
+. "$ROOT/tests/lib_mount_owner.sh"
+. "$ROOT/tests/lib_msize.sh"
+. "$ROOT/tests/lib_errno_oracle.sh"
+. "$ROOT/tests/lib_env.sh"
+
 LEN_ON=1; case "$SERVER_ARGS" in *--no-length*) LEN_ON=0;; esac
 MOUNT_OPTS="trans=tcp,port=$PORT,version=9p2000,cache=none,msize=$MSIZE$EXTRA"
-pass=0; fail=0; SPID=""
-mkdir -p "$OUT"; : > "$OUT/results.txt"
-LOG=$OUT/server.log           # server -v log: Rerror/admit evidence for the oracle
-# shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
-PROBE=$ROOT/build/plain/errno_probe
+pass=0; fail=0; SPID=""; SREF=""; CHILD=""; CREATED_MNT=0
 
-say()   { printf '%s\n' "$*" | tee -a "$OUT/results.txt"; }
+# ---- Phase 0: preconditions. Nothing is created, started or registered, and
+# NO cleanup trap exists yet: an early exit here touches nothing of anyone's.
+say() { printf '%s\n' "$*"; [ -n "${OUT:-}" ] && [ -d "$OUT" ] && printf '%s\n' "$*" >> "$OUT/results.txt"; return 0; }
+if mount_busy "$MNT"; then
+  echo "ABORT: $MNT is already a mount point (or has mounts below it). Not ours: nothing was touched."; exit 1
+fi
+if [ -d "$MNT" ] && [ -n "$(ls -A "$MNT" 2>/dev/null)" ]; then echo "ABORT: $MNT is not empty"; exit 1; fi
+if ss -ltn | grep -q ":$PORT "; then echo "ABORT: TCP port $PORT is in use"; exit 1; fi
+if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ] && [ "${ALLOW_DIRTY:-0}" != 1 ]; then
+  echo "ABORT: the working tree has uncommitted changes; results would not be reproducible from a SHA (ALLOW_DIRTY=1 overrides and is recorded)"; exit 1
+fi
+# One private output directory per run: nothing from an earlier run is overwritten.
+RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)-$$
+OUT=${OUT:-$ROOT/build/mount-run/$RUN_ID-$PHASE}
+mkdir -p "$(dirname "$OUT")" && mkdir "$OUT" || { echo "ABORT: $OUT exists or cannot be created"; exit 1; }
+: > "$OUT/results.txt"
+LOG=$OUT/server.log           # server -v log: Rerror/admit evidence for the oracle
+BIN=$OUT/bin/e9p_synth_server
+# shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
+PROBE=$OUT/bin/errno_probe
+# A fresh build per run, into this run's directory, so the binaries are exactly
+# the committed sources and are recorded by digest.
+make -C "$ROOT" BUILD="$OUT/bin" CFLAGS="-O2 -g" server errno_probe >"$OUT/build.log" 2>&1 || { echo "ABORT: build failed, see $OUT/build.log"; exit 1; }
+
+say() { printf '%s\n' "$*" | tee -a "$OUT/results.txt"; }
 ok()    { pass=$((pass+1)); say "PASS  $1"; }
 bad()   { fail=$((fail+1)); say "FAIL  $1${2:+  [$2]}"; }
 # run CMD with a 30 s limit (shell functions cannot go through timeout)
-run()   { if declare -F "$1" >/dev/null; then "$@"; else timeout 30 "$@"; fi; }
+run()   { if declare -F "$1" >/dev/null; then "$@"; else timeout -k 2 30 "$@"; fi; }
 # check DESC CMD...   passes when the command exits 0
 check() { local d=$1 out; shift
           if out=$(run "$@" 2>&1); then ok "$d"; else bad "$d" "${out//$'\n'/ | }"; return 1; fi; }
-# Negative tests use expect_errno/observe_errno (tests/lib_errno_oracle.sh);
-# the old refuse(), which accepted ANY failure including timeouts, is gone.
-alive() { [ "$(timeout 10 cat "$MNT/version" 2>/dev/null)" = "embedded-9p synth 0" ]; }
+alive() { [ "$(timeout -k 2 10 cat "$MNT/version" 2>/dev/null)" = "embedded-9p synth 0" ]; }
 # shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
 ALIVE=alive
-# Every test below writes: never let one run outside a real 9p mount.
-require_mounted() { grep -q " $MNT 9p " /proc/mounts || { say "ABORT: $MNT is not a 9p mount"; exit 1; }; }
 eq()    { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2' want '$3'"; fi; }
+# Every test below writes: never let one run outside OUR 9p mount.
+require_mounted() { _owned_still "$MNT" || { say "ABORT: $MNT is not the 9p mount this run created"; exit 1; }; }
 
+# ---- server: only the process this script started, identified by pid+start time
 start_server() {
   "$BIN" --port "$PORT" $SERVER_ARGS -v 2>>"$OUT/server.log" &
   SPID=$!
-  for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return 0; sleep 0.1; done
+  child_register SREF "$SPID" || return 1
+  for _ in $(seq 50); do
+    # the listener on our port must belong to OUR child, not just "something answers"
+    if ss -ltnpH "sport = :$PORT" 2>/dev/null | grep -q "pid=$SPID,"; then return 0; fi
+    child_alive "$SREF" || return 1
+    sleep 0.1
+  done
   return 1
 }
-stop_server() { [ -n "$SPID" ] || return 0
-                kill -CONT "$SPID" 2>/dev/null; kill "$SPID" 2>/dev/null
-                for _ in $(seq 30); do kill -0 "$SPID" 2>/dev/null || break; sleep 0.1; done
-                kill -9 "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SPID=""; }
-do_mount()  { sudo timeout 30 mount -t 9p 127.0.0.1 "$MNT" -o "$MOUNT_OPTS"; }
-do_umount() { sudo umount "$MNT"; }
-# Normal umount first; forced/lazy only as recovery.
-cleanup()   { exec 9<&- 8<&-
-              if grep -q " $MNT 9p " /proc/mounts; then
-                timeout 15 sudo umount "$MNT" 2>/dev/null || sudo umount -f -l "$MNT" 2>/dev/null
-              fi
-              stop_server; }
+stop_server() { [ -n "$SREF" ] || return 0
+                reap_child "$SREF" 3; wait "$SPID" 2>/dev/null; SREF=""; SPID=""; }
+do_mount()  { acquire_mount "$MNT" $SUDO timeout -k 2 30 mount -t 9p 127.0.0.1 "$MNT" -o "$MOUNT_OPTS"; }
+do_umount() { release_mount "$MNT"; local rc=$?
+              [ "$rc" = 1 ] && { force_release_mount "$MNT"; rc=$?; }
+              return "$rc"; }
+# Cleanup order matters: a STOPPED server would make umount hang, so resume it
+# first; then our own child process (if any); then our own mounts; then the server.
+cleanup()   { exec 9<&- 8<&- 7<&- 2>/dev/null
+              [ -n "$SREF" ] && child_alive "$SREF" && kill -CONT "$SPID" 2>/dev/null
+              reap_child "$CHILD" 3
+              cleanup_mounts
+              stop_server
+              if [ "$CREATED_MNT" = 1 ] && ! mount_busy "$MNT"; then $SUDO rmdir "$MNT" 2>/dev/null; fi; }
+# The trap exists only now: from here on cleanup works from what was ACQUIRED.
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# Preconditions: nothing mounted or present at $MNT, port free.
-if grep -q " $MNT " /proc/mounts; then echo "$MNT is already a mount point"; exit 1; fi
-if [ -d "$MNT" ] && [ -n "$(ls -A "$MNT" 2>/dev/null)" ]; then echo "$MNT is not empty"; exit 1; fi
-if ss -ltn | grep -q ":$PORT "; then echo "TCP port $PORT is in use"; exit 1; fi
-make -C "$ROOT" BUILD=build/plain CFLAGS="-O2 -g" server errno_probe >/dev/null || { echo "build failed"; exit 1; }
-
 say "== environment"
 record_env
-say "phase:  $PHASE"
+say "phase:  $PHASE   output: $OUT"
+say "binary: $(sha256sum "$BIN" "$PROBE" | sed "s|$OUT/bin/||" | tr '\n' ' ')"
 say "mount:  mount -t 9p 127.0.0.1 $MNT -o $MOUNT_OPTS"
 say "server: $BIN --port $PORT $SERVER_ARGS"
-sudo modprobe 9pnet_fd && sudo modprobe 9p || { say "cannot load 9p modules"; exit 1; }
-sudo mkdir -p "$MNT"
+# Separate calls: each privileged command is its own authorization item.
+$SUDO modprobe 9pnet_fd || { say "ABORT: cannot load 9pnet_fd"; exit 1; }
+$SUDO modprobe 9p || { say "ABORT: cannot load 9p"; exit 1; }
+if [ ! -d "$MNT" ]; then $SUDO mkdir "$MNT" && CREATED_MNT=1 || { say "ABORT: cannot create $MNT"; exit 1; }; fi
 : > "$OUT/server.log"
-start_server || { say "server did not start"; exit 1; }
+start_server || { say "ABORT: the server this script started is not listening on $PORT"; exit 1; }
 
 say "== mount"
-check "mount" do_mount || exit 1
-say "$(grep " $MNT " /proc/mounts)"
+do_mount || { say "ABORT: mount did not produce a mount we own"; exit 1; }
 require_mounted
-ok "mount appears as 9p"
-# M04: three different msize values, never conflated. The kernel rewrites its
-# msize option to the NEGOTIATED value, so /proc/mounts is the effective one.
-SERVER_MAX=$(sed -n 's/.*server_max_msize=\([0-9]*\).*/\1/p' "$OUT/server.log" | head -n 1)
-NEGOTIATED=$(grep " $MNT 9p " /proc/mounts | sed -n 's/.*[ ,]msize=\([0-9]*\).*/\1/p' | head -n 1)
-MSIZE_DESC="client_requested_msize=$MSIZE server_max_msize=${SERVER_MAX:-unknown} negotiated_msize=${NEGOTIATED:-unknown}"
-say "INFO  $MSIZE_DESC"
+say "$(grep " $MNT " /proc/mounts)"
+ok "mount is ours and is 9p ($(mi_identity "$MNT"))"
+# M04: every msize value comes from this run's evidence, none is assumed.
+msize_collect "$OUT/server.log" "$(grep " $MNT 9p " /proc/mounts)" "$MSIZE"
+say "INFO  $M_DESC"
 say "INFO  effective mount options: $(grep " $MNT 9p " /proc/mounts | cut -d' ' -f4)"
-say "INFO  server settings: $(grep -m1 '^listening on\|listening on' "$OUT/server.log")"
+say "INFO  server settings: $(grep -m1 'listening on' "$OUT/server.log")"
+if msize_check; then ok "msize values known and consistent"; else bad "msize values" "$MSIZE_WHY"; fi
+MSIZE_DESC=$M_DESC
 
 if [ "$PHASE" = functional ]; then
 say "== ls / stat"
@@ -163,7 +191,7 @@ eq "led reads back 0" "$(cat "$MNT/gpio/led")" "0"
 # The kernel maps the server's "Invalid argument" to EIO (measured, kernel
 # 6.12, docs/results/functional-64fids.txt); the Rerror text in the server log
 # is what ties that EIO to the server's refusal and not to a failed link.
-STATE_CMD='cat "$MNT/gpio/led"' expect_errno "echo 2 > led is rejected" EIO "Invalid argument" open "$MNT/gpio/led" wronly,trunc $'2\n'
+STATE_PATHS="$MNT/gpio/led" expect_errno "echo 2 > led is rejected" write EIO "118:Invalid argument" open "$MNT/gpio/led" wronly,trunc $'2\n'
 eq "led unchanged after bad write" "$(cat "$MNT/gpio/led")" "0"
 check "echo hello > scratch" bash -c "echo hello > '$MNT/scratch'"
 eq "scratch reads back" "$(cat "$MNT/scratch")" "hello"
@@ -174,13 +202,13 @@ say "INFO  scratch after append: $(tr '\n' '|' < "$MNT/scratch")"
 head -c 16384 /dev/urandom > "$OUT/rand16k"
 check "dd 16 KiB into scratch" dd if="$OUT/rand16k" of="$MNT/scratch" bs=4096 2>/dev/null
 check "16 KiB scratch round trip" cmp "$OUT/rand16k" "$MNT/scratch"
-STATE_CMD='md5sum < "$MNT/scratch"' expect_errno "write at scratch capacity" ENOSPC "No space left on device" pwrite "$MNT/scratch" 16384 4096
+STATE_PATHS="$MNT/scratch" expect_errno "write at scratch capacity" pwrite ENOSPC "118:No space left on device" pwrite "$MNT/scratch" 16384 4096
 check "write to sink" bash -c "head -c 100000 /dev/zero > '$MNT/sink'"
 
 say "== rejected writes leave state unchanged"
 echo 1 > "$MNT/gpio/led"
 for badv in "11" "x" "10" $'1\n\n'; do
-  STATE_CMD='cat "$MNT/gpio/led"' expect_errno "rejected led write '${badv//$'\n'/\\n}'" EIO "Invalid argument" open "$MNT/gpio/led" wronly,trunc "$badv"
+  STATE_PATHS="$MNT/gpio/led" expect_errno "rejected led write '${badv//$'\n'/\\n}'" write EIO "118:Invalid argument" open "$MNT/gpio/led" wronly,trunc "$badv"
 done
 check "empty rewrite of led is accepted (open O_TRUNC, no data)" bash -c "printf '' > '$MNT/gpio/led'"
 eq "led still 1 after rejected writes" "$(cat "$MNT/gpio/led")" "1"
@@ -198,27 +226,45 @@ eq "pwd in gpio" "$(cd "$MNT/gpio" && pwd -P)" "$MNT/gpio"
 eq "cd ../gpio/.." "$(cd "$MNT/gpio/../gpio/.." && pwd -P)" "$MNT"
 eq "cd .. above mount root" "$(cd "$MNT" && cd .. && pwd -P)" "$(dirname "$MNT")"
 eq "path with .. in the middle" "$(cat "$MNT/gpio/../version")" "embedded-9p synth 0"
-expect_errno "cd into a file" ENOTDIR - chdir "$MNT/version"
-expect_errno "stat missing file" ENOENT - stat "$MNT/nothere"
+expect_errno "cd into a file" chdir ENOTDIR - chdir "$MNT/version"
+expect_errno "stat missing file" stat ENOENT - stat "$MNT/nothere"
 
 say "== permissions (as $(id -un))"
 # Errnos below are the ones measured in docs/results/functional-*.txt. For an
 # ordinary user the kernel may refuse before the server is asked, so no Rerror
 # is demanded ("-"); the state and survival checks still apply.
-STATE_CMD='cat "$MNT/version"' expect_errno "write to read-only file"  EACCES - open "$MNT/version" wronly,creat,trunc
-expect_errno "read 0600 file"           EACCES - read "$MNT/secret"
-expect_errno "list unsearchable dir"    EACCES - opendir "$MNT/private"
-expect_errno "read file in 0700 dir"    EACCES - read "$MNT/private/inside"
-expect_errno "read a write-only file"   EACCES - read "$MNT/sink"
-expect_errno "touch new file (create)"  EACCES - open "$MNT/newfile" wronly,creat
-expect_errno "mkdir"                    EACCES - mkdir "$MNT/newdir"
-STATE_CMD='md5sum < "$MNT/scratch"' expect_errno "rm" EACCES - unlink "$MNT/scratch"
-STATE_CMD='stat -c %a "$MNT/scratch"' expect_errno "chmod" EPERM - chmod "$MNT/scratch" 600
+STATE_PATHS="$MNT/version" expect_errno "write to read-only file" open EACCES - open "$MNT/version" wronly,creat,trunc
+expect_errno "read 0600 file"           open    EACCES - read "$MNT/secret"
+expect_errno "list unsearchable dir"    opendir EACCES - opendir "$MNT/private"
+expect_errno "read file in 0700 dir"    open    EACCES - read "$MNT/private/inside"
+expect_errno "read a write-only file"   open    EACCES - read "$MNT/sink"
+ABSENT_PATHS="$MNT/newfile" expect_errno "touch new file (create)" open EACCES - open "$MNT/newfile" wronly,creat
+ABSENT_PATHS="$MNT/newdir" expect_errno "mkdir" mkdir EACCES - mkdir "$MNT/newdir"
+STATE_PATHS="$MNT/scratch" expect_errno "rm" unlink EACCES - unlink "$MNT/scratch"
+STATE_PATHS="$MNT/scratch" expect_errno "chmod" chmod EPERM - chmod "$MNT/scratch" 600
 say "== permissions (as root: kernel allows, the SERVER must refuse)"
-# Here the refusal can only come from the server: demand its Rerror text.
-PROBE_PREFIX=sudo expect_errno "root reads 0600 file"     EACCES "permission denied" read "$MNT/secret"
-PROBE_PREFIX=sudo expect_errno "root lists unsearchable"  EACCES "permission denied" opendir "$MNT/private"
-STATE_CMD='cat "$MNT/version"' PROBE_PREFIX=sudo expect_errno "root writes read-only" EACCES "permission denied" open "$MNT/version" wronly,creat,trunc
+# Root runs the probe through sudo. Before each such call: the probe binary must
+# be the one built for this run (digest, owner, not writable by others) and the
+# mount must still be ours. The operations are READ-ONLY (open without
+# O_CREAT/O_TRUNC), so a server bug cannot make root modify anything.
+root_expect() { # DESC STAGE ERRNO SPEC PROBE_ARGS...
+  if ! root_probe_ok; then bad "$1" "root probe precondition failed: $ROOT_WHY"; return 1; fi
+  PROBE_PREFIX="$SUDO" expect_errno "$@"
+}
+root_probe_ok() {
+  local d
+  ROOT_WHY=""
+  _owned_still "$MNT" || { ROOT_WHY="$MNT is not our mount"; return 1; }
+  d=$(sha256sum "$PROBE" | cut -d' ' -f1)
+  [ "$d" = "$PROBE_SHA" ] || { ROOT_WHY="probe digest changed since the build"; return 1; }
+  [ "$(stat -c %u "$PROBE")" = "$(id -u)" ] || { ROOT_WHY="probe not owned by the invoking user"; return 1; }
+  case $(stat -c %A "$PROBE") in ?????w*|????????w*) ROOT_WHY="probe is group/world writable"; return 1;; esac
+  case $PROBE in "$OUT"/bin/*) ;; *) ROOT_WHY="probe outside this run's build directory"; return 1;; esac
+}
+PROBE_SHA=$(sha256sum "$PROBE" | cut -d' ' -f1)
+STATE_PATHS="$MNT/version" root_expect "root reads 0600 file"     open    EACCES "*:permission denied" read "$MNT/secret"
+STATE_PATHS="$MNT/version" root_expect "root lists unsearchable"  opendir EACCES "*:permission denied" opendir "$MNT/private"
+STATE_PATHS="$MNT/version" root_expect "root writes read-only"    open    EACCES "*:permission denied" open "$MNT/version" wronly
 
 say "== fsync"
 check "fsync on scratch (python os.fsync)" python3 -c "
@@ -286,9 +332,16 @@ r=$(timeout 3 tail -F "$MNT/status" 2>&1 | tr '\n' '|'); say "INFO  tail -F stat
 say "INFO  final status: $(cat "$MNT/status")"
 say "== umount / remount x20"
 check "umount" do_umount
-eq "no longer mounted" "$(grep -c " $MNT 9p " /proc/mounts)" "0"
-n=0; for i in $(seq 20); do do_mount 2>/dev/null && [ "$(cat "$MNT/version")" = "embedded-9p synth 0" ] && n=$((n+1)); do_umount 2>/dev/null; done
+eq "our mount is gone" "$(mi_entries "$MNT" | wc -l)" "0"
+n=0; cyc_bad=""
+for i in $(seq 20); do
+  if ! do_mount; then cyc_bad="cycle $i: mount failed"; break; fi
+  [ "$(timeout -k 2 10 cat "$MNT/version")" = "embedded-9p synth 0" ] && n=$((n+1))
+  if ! do_umount; then cyc_bad="cycle $i: umount failed, stopping before another mount can stack"; break; fi
+done
+[ -z "$cyc_bad" ] || say "ABORT: $cyc_bad"
 eq "20 mount/read/umount cycles" "$n" "20"
+[ -z "$cyc_bad" ] || exit 1
 
 fi
 if [ "$PHASE" = length ]; then
@@ -420,85 +473,93 @@ eq "': >' size" "$(stat -c %s "$MNT/scratch")" "0"
 printf 'keep\n' > "$MNT/scratch"
 # Provider obligation: a refused truncate changes neither content nor length.
 # The kernel's errno for the server's "No space left on device" is OBSERVED.
-STATE_CMD='printf "%s|" "$(cat "$MNT/scratch")" "$(stat -c %s "$MNT/scratch")"' observe_errno "truncate beyond capacity is refused" "No space left on device" truncate "$MNT/scratch" 20000
+STATE_PATHS="$MNT/scratch" observe_errno "truncate beyond capacity is refused" "126:No space left on device" truncate "$MNT/scratch" 20000
 eq "scratch kept after refused truncate: content" "$(cat "$MNT/scratch")" "keep"
 eq "scratch kept after refused truncate: size" "$(stat -c %s "$MNT/scratch")" "5"
 
 say "== M001-R: name with an invalid UTF-8 byte (errno OBSERVED, not assumed)"
+INV_L0=$(wc -l < "$LOG")
 observe_errno "stat of a name with byte 0xFF" "-" stat "$MNT/bad"$'\xff'
 observe_errno "open of a name with byte 0xFF" "-" open "$MNT/bad"$'\xff' rdonly
 eq "mount works after invalid names" "$(cat "$MNT/version")" "embedded-9p synth 0"
-say "INFO  Rerror texts the server logged for those names: $(grep -o 'Rerror "[^"]*"' "$LOG" | sort | uniq -c | tr '\n' ';')"
+say "INFO  Rerror texts the server logged since those two calls: $(tail -n +$((INV_L0 + 1)) "$LOG" | grep -o 'Rerror "[^"]*"' | sort | uniq -c | tr '\n' ';')"
 fi
 
 if [ "$PHASE" = recovery ]; then
 say "== disconnect and recovery"
-grep -q " $MNT 9p " /proc/mounts && do_umount
 now_ms() { date +%s%3N; }
+mount_or_abort() { do_mount || { say "ABORT: cannot (re)mount; stopping before anything stacks"; exit 1; }; require_mounted; }
+umount_or_abort() { do_umount || { say "ABORT: cannot unmount our mount; stopping (see RESIDUE lines)"; exit 1; }; }
+# The server this script started, killed on purpose; forget it so cleanup does not
+# signal a recycled pid.
+kill_server_9() { kill -KILL "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SREF=""; SPID=""; }
+# A client process of THIS script, tracked by pid and start time. Never selected
+# by name. $1 = output stem; rc and end time are recorded by the wrapper itself.
+bg_cat() { ( timeout -k 2 120 cat "$MNT/version" > "$OUT/$1.out" 2>&1; echo $? > "$OUT/$1.rc"; now_ms > "$OUT/$1.t" ) &
+           BGPID=$!; child_register CHILD "$BGPID"; }
+wait_bg() { local stem=$1 i; for ((i = 0; i < ${2:-100}; i++)); do [ -e "$OUT/$stem.rc" ] && break; sleep 0.1; done
+            reap_child "$CHILD" 3; wait "$BGPID" 2>/dev/null; CHILD=""; }
 
 say "-- A. server SIGKILL under a live mount (peer closed: FIN/RST)"
-do_mount; require_mounted
+mount_or_abort
 exec 9< "$MNT/scratch"
-t0=$(now_ms); kill -9 "$SPID"; wait "$SPID" 2>/dev/null; SPID=""
-r=$(timeout 30 ls "$MNT" 2>&1); rc=$?; t1=$(now_ms)
+t0=$(now_ms); kill_server_9
+r=$(timeout -k 2 30 ls "$MNT" 2>&1); rc=$?; t1=$(now_ms)
 say "INFO  ls after SIGKILL: rc=$rc after $((t1-t0)) ms: '${r//$'\n'/ | }'"
-r=$(timeout 30 cat "$MNT/version" 2>&1); say "INFO  cat after SIGKILL: rc=$? '${r//$'\n'/ | }'"
+r=$(timeout -k 2 30 cat "$MNT/version" 2>&1); say "INFO  cat after SIGKILL: rc=$? '${r//$'\n'/ | }'"
 exec 9<&-
 t0=$(now_ms)
-if timeout 20 sudo umount "$MNT" 2>/dev/null; then say "INFO  plain umount worked after $(( $(now_ms)-t0 )) ms"
-else say "INFO  plain umount failed/hung; using umount -f -l"; sudo umount -f -l "$MNT"; fi
-eq "stale mount removed" "$(grep -c " $MNT 9p " /proc/mounts)" "0"
-start_server && ok "server restarted" || bad "server restarted"
-check "remount after server crash" do_mount
-eq "read works after remount" "$(cat "$MNT/version")" "embedded-9p synth 0"
-do_umount
+release_mount "$MNT"; rc=$?
+if [ "$rc" = 0 ]; then say "INFO  plain umount worked after $(( $(now_ms)-t0 )) ms"
+else say "INFO  plain umount failed/hung (rc=$rc); recovery lazy/forced umount of OUR mount"; force_release_mount "$MNT"; fi
+eq "stale mount removed" "$(mi_entries "$MNT" | wc -l)" "0"
+start_server && ok "server restarted" || { bad "server restarted"; exit 1; }
+mount_or_abort
+eq "read works after remount" "$(timeout -k 2 20 cat "$MNT/version")" "embedded-9p synth 0"
+umount_or_abort
 
 say "-- B. server frozen (SIGSTOP): TCP connection stays up, nothing answers"
-do_mount; require_mounted
+mount_or_abort
 kill -STOP "$SPID"
 rm -f "$OUT/b.rc"
 t0=$(now_ms)
-( cat "$MNT/version" > "$OUT/b.out" 2>&1; echo $? > "$OUT/b.rc"; now_ms > "$OUT/b.t" ) &
-bpid=$!
+bg_cat b
 sleep 8
 if [ -e "$OUT/b.rc" ]; then say "INFO  cat finished while the server was frozen (rc=$(cat "$OUT/b.rc"))"
 else say "INFO  cat still blocked after 8 s with the server frozen (no client-side timeout)"; fi
-cpid=$(pgrep -n -f "^cat $MNT/version"); state=$(ps -o stat= -p "${cpid:-0}" 2>/dev/null)
-say "INFO  blocked cat: pid=${cpid:-none} state=${state:-gone}"
-[ -n "$cpid" ] && kill -TERM "$cpid" 2>/dev/null; sleep 3
-if kill -0 "${cpid:-0}" 2>/dev/null; then say "INFO  SIGTERM does not remove the blocked cat after 3 s"; else say "INFO  SIGTERM removed the blocked cat"; fi
+state=$(ps -o stat= -p "$BGPID" 2>/dev/null)
+say "INFO  blocked client wrapper: pid=$BGPID state=${state:-gone}"
+kill -TERM "$BGPID" 2>/dev/null; sleep 3
+if child_alive "$CHILD"; then say "INFO  SIGTERM does not remove the blocked client after 3 s"; else say "INFO  SIGTERM removed the blocked client"; fi
 t1=$(now_ms); kill -CONT "$SPID"
-for _ in $(seq 100); do [ -e "$OUT/b.rc" ] && break; sleep 0.1; done
-wait "$bpid" 2>/dev/null
+wait_bg b 100
 say "INFO  after SIGCONT the request finished in $(( $(cat "$OUT/b.t" 2>/dev/null || now_ms) - t1 )) ms, rc=$(cat "$OUT/b.rc" 2>/dev/null)"
-eq "mount usable again after the server resumes" "$(timeout 20 cat "$MNT/version")" "embedded-9p synth 0"
-do_umount
+eq "mount usable again after the server resumes" "$(timeout -k 2 20 cat "$MNT/version")" "embedded-9p synth 0"
+umount_or_abort
 
 say "-- C. server frozen, then killed: how fast do waiting clients learn it?"
-do_mount; require_mounted
+mount_or_abort
 kill -STOP "$SPID"; rm -f "$OUT/c.rc"
-( cat "$MNT/version" > "$OUT/c.out" 2>&1; echo $? > "$OUT/c.rc"; now_ms > "$OUT/c.t" ) &
-cbg=$!
+bg_cat c
 sleep 3
-t0=$(now_ms); kill -9 "$SPID"; wait "$SPID" 2>/dev/null; SPID=""
-for _ in $(seq 100); do [ -e "$OUT/c.rc" ] && break; sleep 0.1; done
-wait "$cbg" 2>/dev/null
+t0=$(now_ms); kill -CONT "$SPID"; kill_server_9
+wait_bg c 100
 say "INFO  blocked request failed $(( $(cat "$OUT/c.t" 2>/dev/null || now_ms) - t0 )) ms after the server died, rc=$(cat "$OUT/c.rc" 2>/dev/null): $(tr '\n' ' ' < "$OUT/c.out")"
-timeout 20 sudo umount "$MNT" 2>/dev/null || sudo umount -f -l "$MNT"
-eq "stale mount removed" "$(grep -c " $MNT 9p " /proc/mounts)" "0"
-start_server && ok "server restarted" || bad "server restarted"
+release_mount "$MNT" || force_release_mount "$MNT"
+eq "stale mount removed" "$(mi_entries "$MNT" | wc -l)" "0"
+start_server && ok "server restarted" || { bad "server restarted"; exit 1; }
 
 say "-- D. client leaves with fids open: the server must reclaim them"
-do_mount; require_mounted; exec 9< "$MNT/scratch"; exec 8< "$MNT/version"
-sudo umount -f -l "$MNT"; exec 9<&- 8<&-
+mount_or_abort; exec 9< "$MNT/scratch"; exec 8< "$MNT/version"
+force_release_mount "$MNT"; exec 9<&- 8<&-   # deliberate lazy detach of OUR mount while fids are open
 sleep 1
 say "INFO  server log tail: $(tail -n 3 "$OUT/server.log" | tr '\n' '|')"
 eq "server closed the abandoned connection (last event)" "$(sed -E 's/^\[[0-9.]+\] //' "$OUT/server.log" | grep -E '^(admit|close) ' | tail -n 1 | cut -c1-5)" "close"
 
 say "-- E. orderly shutdown (SIGTERM) with an open fid"
-do_mount; require_mounted; exec 9< "$MNT/scratch"
-kill -TERM "$SPID"; wait "$SPID" 2>/dev/null; SPID=""
-exec 9<&-; sudo umount -f -l "$MNT" 2>/dev/null
+mount_or_abort; exec 9< "$MNT/scratch"
+kill -TERM "$SPID"; wait "$SPID" 2>/dev/null; SREF=""; SPID=""
+exec 9<&-; force_release_mount "$MNT"
 grep -E "stopping|after shutdown" "$OUT/server.log" | tail -2 | sed 's/^/INFO  /' | tee -a "$OUT/results.txt"
 fi
 say

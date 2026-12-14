@@ -109,7 +109,10 @@ alive_logs() { printf '[4.000]   127.0.0.1:1 T118 -> Rerror "Late"\n' >> "$LOG";
 ALIVE=alive_logs run expect_errno "w" write EIO "118:Late" x;      verdict bad "log written after the probe" "no 'T118"
 stub "$(RERR 118 'Other' "$RW")"
 ALIVE=alive_logs run expect_errno "w" write EIO "118:Late" x;      verdict bad "late line beyond a non-empty window" "no 'T118"
+stub "$(RERR 110 'permission denied' "$RW")"
+run expect_errno "w" write EIO "*:permission denied" x;            verdict ok  "any request type" ""
 stub "$RW"
+run expect_errno "w" write EIO "*:permission denied" x;            verdict bad "any type still needs the line" "no 'T"
 run expect_errno "w" write EIO "bogus" x;                          verdict bad "malformed spec" "bad RERROR spec"
 
 # ---- continuity: same connection, session alive, state intact, nothing created
