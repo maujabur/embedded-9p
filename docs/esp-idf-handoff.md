@@ -23,7 +23,7 @@ The core compiled with no warnings for Xtensa ESP32-S3 (see section 6).
 Contract: docs/transport.md section 1 (read it first). Summary of
 `e9p_tcp.c`, which passed the Linux mount tests:
 
-1. Per connection: one session (`e9p_session_init` on caller memory), one rx
+1. Per connection: one session (`e9p_session_init` on a statically declared or allocated `e9p_session` plus `e9p_fid[max_fids]`), one rx
    and one tx buffer of `msize_max` each. `e9p_session_reset` on accept and on
    every close. Reset runs the provider's `clunk` for every open fid.
 2. Receive: read 4 bytes, `e9p_frame_size()` against the negotiated msize (or
@@ -48,7 +48,7 @@ these are **unverified** against the ESP-IDF sources):
 | `TCP_USER_TIMEOUT` | not available in lwIP. See section 5 |
 | `TCP_KEEPIDLE/INTVL/CNT` | supported per socket according to the ESP-IDF lwIP guide cited in transport.md; whether a Kconfig switch is needed is unverified |
 | `clock_gettime` | `esp_timer_get_time()` or tick count |
-| `calloc` at startup | prefer static storage (`E9P_SESSION_STORAGE`) and static buffers |
+| `calloc` at startup | prefer static storage (`static e9p_session s; static e9p_fid f[N];`) and static buffers |
 
 Open design question for 005: split the connection logic (framing, tx queue,
 admission) out of `e9p_tcp.c` into a socket-agnostic layer, or write a second
@@ -77,8 +77,9 @@ transport. This mission did not do it (it would be a substantial change).
   a fixed width or 0; see semantics.md, "Resource kinds and length". Wrong
   lengths made `>>`, `truncate`, `tail -f` and `mmap` misbehave **M**.
 * `truncate`: Linux sends `open(O_TRUNC)` as a length-only `Twstat`, never as
-  `Topen` with OTRUNC **M**. Implement `truncate` (or leave it NULL: length 0
-  is then a no-op).
+  `Topen` with OTRUNC **M**. Finite content needs a `truncate` hook (NULL now
+  refuses truncation); flag command/state nodes `E9P_NF_CMD` so that
+  `echo 1 > led` keeps working. Topen|OTRUNC is also routed to the same hook.
 * Permission bits are enforced only for "other" (no identity). The kernel checks
   mode bits before the server for ordinary users, and root reaches the server
   **M**.

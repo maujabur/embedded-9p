@@ -700,6 +700,29 @@ static void test_truncate_wstat(void)
     e9p_tcp_destroy(e.srv);
 }
 
+/* C06: an empty write must not change the content or length of scratch. */
+static void test_empty_write(void)
+{
+    env e;
+    int fd;
+    size_t n;
+    env_open(&e, NULL);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    n = mk(tx, 110, 2, "wwhs", 1u, 10u, 1, "scratch");
+    CHECK(rpc(&e, fd, n) == 111);
+    n = mk(tx, 112, 3, "wb", 10u, 2);
+    CHECK(rpc(&e, fd, n) == 113);
+    n = mk(tx, 118, 4, "wqD", 10u, (uint64_t)0, "abc", 3u);
+    CHECK(rpc(&e, fd, n) == 119);
+    CHECK(e.sy.scratch_len == 3);
+    n = mk(tx, 118, 5, "wqD", 10u, (uint64_t)100, "", 0u);
+    CHECK(rpc(&e, fd, n) == 119);
+    CHECK(e.sy.scratch_len == 3);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
 static void test_shutdown_releases_fids(void)
 {
     env e;
@@ -730,6 +753,7 @@ int main(void)
     test_admission_hook_evicts_idle();
     test_concurrent_clients();
     test_truncate_wstat();
+    test_empty_write();
     test_shutdown_releases_fids();
     printf("test_tcp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

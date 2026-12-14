@@ -22,7 +22,7 @@
 typedef struct conn {
     int fd; /* -1 = free */
     e9p_session *sess;
-    uint64_t *sess_mem;
+    e9p_fid *fids;
     uint8_t *rx, *tx;
     uint32_t rx_have, rx_need;
     size_t tx_len, tx_off;
@@ -450,17 +450,17 @@ e9p_tcp_server *e9p_tcp_create(const e9p_tcp_config *cfg, int *err)
     ec.max_pending = 0;
     for (i = 0; i < cfg->max_conns; i++) {
         conn *c = &s->c[i];
-        size_t mem = E9P_SESSION_MEM(cfg->max_fids);
         c->fd = -1;
-        c->sess_mem = calloc((mem + 7u) / 8u, sizeof(uint64_t));
+        c->sess = calloc(1, sizeof *c->sess);
+        c->fids = calloc(cfg->max_fids, sizeof *c->fids);
         c->rx = malloc(cfg->msize_max);
         c->tx = malloc(cfg->msize_max);
-        if (!c->sess_mem || !c->rx || !c->tx) {
+        if (!c->sess || !c->fids || !c->rx || !c->tx) {
             e = ENOMEM;
             goto fail;
         }
-        if (e9p_session_init(c->sess_mem, mem, &ec, cfg->provider,
-                             cfg->provider_ctx, &c->sess) != E9P_OK) {
+        if (e9p_session_init(c->sess, c->fids, cfg->max_fids, &ec,
+                             cfg->provider, cfg->provider_ctx) != E9P_OK) {
             e = EINVAL; /* bad config or invalid resource tree */
             goto fail;
         }
@@ -631,7 +631,8 @@ void e9p_tcp_destroy(e9p_tcp_server *s)
             conn *c = &s->c[i];
             if (c->fd >= 0)
                 conn_close(s, c, "server shutdown");
-            free(c->sess_mem);
+            free(c->fids);
+            free(c->sess);
             free(c->rx);
             free(c->tx);
         }

@@ -529,6 +529,20 @@ static void test_pack_limits(void)
     m.u.error.ename.p = NULL; m.u.error.ename.len = 3;
     CHECK_ST(e9p_pack(out, sizeof out, &m, &n), E9P_ERR_ARG);
 
+    /* malformed UTF-8 in outgoing text is refused; binary data is not text */
+    m.u.error.ename.p = "a\xC0\xAF"; m.u.error.ename.len = 3;
+    CHECK_ST(e9p_pack(out, sizeof out, &m, &n), E9P_ERR_STRING);
+    m.u.error.ename.p = "\xED\xA0\x80"; m.u.error.ename.len = 3;
+    CHECK_ST(e9p_pack(out, sizeof out, &m, &n), E9P_ERR_STRING);
+    m.u.error.ename.p = "caf\xC3\xA9"; m.u.error.ename.len = 5;
+    CHECK_ST(e9p_pack(out, sizeof out, &m, &n), E9P_OK);
+    {
+        static const uint8_t bin[3] = {0xFF, 0x00, 0xC0};
+        memset(&m, 0, sizeof m);
+        m.type = E9P_RREAD; m.u.rread.count = 3; m.u.rread.data = bin;
+        CHECK_ST(e9p_pack(out, sizeof out, &m, &n), E9P_OK);
+    }
+
     /* Rread count larger than buffer */
     memset(&m, 0, sizeof m);
     m.type = E9P_RREAD; m.u.rread.count = 0xFFFFFFFFu; m.u.rread.data = out;
@@ -550,7 +564,7 @@ static void test_stat_size_helpers(void)
 {
     e9p_stat st;
     uint8_t b[128];
-    size_t n;
+    size_t n = 0; /* gcc -flto false positive */
 
     memset(&st, 0, sizeof st);
     CHECK(e9p_stat_size(&st) == E9P_STAT_MIN_SIZE);

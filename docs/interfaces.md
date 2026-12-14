@@ -31,9 +31,9 @@ business.
 ## 2. Session core: `include/e9p/e9p.h` (implemented)
 
 ```c
-e9p_status e9p_session_init(void *mem, size_t mem_len, const e9p_config *cfg,
-                            const e9p_provider *prov, void *ctx,
-                            e9p_session **out);
+e9p_status e9p_session_init(e9p_session *s, e9p_fid *fids, size_t fid_cap,
+                            const e9p_config *cfg, const e9p_provider *prov,
+                            void *ctx);
 e9p_result e9p_session_handle(e9p_session *s, const uint8_t *rx, size_t rx_len,
                               uint8_t *tx, size_t tx_cap, size_t *tx_len);
 void       e9p_session_reset(e9p_session *s);
@@ -57,12 +57,20 @@ returned yet), `E9P_DROP` (close the connection). Message behavior is in
 
 ### Memory ownership and alignment
 
-- **Session memory.** The caller provides `mem` with `mem_len >=
-  E9P_SESSION_MEM(max_fids)` bytes, aligned to `E9P_MEM_ALIGN` (8). Misaligned
-  or short memory is rejected (`E9P_ERR_ALIGN`, `E9P_ERR_NOSPACE`). The core
-  zeroes it, owns its contents until the session is discarded, and never
-  frees it. Static allocation: `E9P_SESSION_STORAGE(name, n)` declares a
-  correctly aligned `static uint64_t` array.
+- **Session memory.** The caller provides two correctly typed objects: one
+  `e9p_session` and an array `e9p_fid fids[fid_cap]` with `fid_cap >=
+  max_fids`. Declare them (`static e9p_session sess; static e9p_fid
+  fids[32];`) or allocate them with `calloc`/`malloc` as those types. Do not
+  place them inside a `uint8_t` or `uint64_t` buffer: C's effective-type rules
+  make that undefined behaviour, which is why the earlier `void *mem` design
+  was replaced (audit finding B01). Alignment is therefore the compiler's
+  or allocator's job; `e9p_session_init` still rejects a pointer that is
+  misaligned for its type (`E9P_ERR_ALIGN`, a caller bug) and `fid_cap <
+  max_fids` (`E9P_ERR_NOSPACE`). The core zeroes `*s` and the first
+  `max_fids` entries, uses them until the session is discarded, and never
+  frees them. Footprint is `sizeof(e9p_session) + max_fids * sizeof(e9p_fid)`
+  (28 + 16 x n on 32-bit targets), unchanged from before. The headers compile
+  as C99 and C++ (`-fsyntax-only` checked with g++ and clang++).
 - **rx/tx buffers.** Owned by the caller, passed on every call. The core
   keeps no pointer into them after `e9p_session_handle()` returns. During the
   call, decoded strings and data are views into `rx`; provider `write`
@@ -112,10 +120,25 @@ typedef struct e9p_provider {
   an i/o error.
 - `clunk` is called exactly once for each successful open, including when a
   session reset discards the fid.
-- `truncate` (optional, added at the end of the structure; NULL keeps old
-  providers valid) runs for a length-only `Twstat`, which is how Linux sends
-  `open(O_TRUNC)`. The core has checked that the node is a file with the
-  other-write bit. NULL: length 0 is a no-op, other lengths are refused.
+- `truncate` (optional) is the single truncation hook for finite content. It
+  runs for a length-only `Twstat` (how Linux sends `open(O_TRUNC)` and
+  `truncate(2)`) and for `Topen` with OTRUNC (length 0). The core has checked
+  that the node is a file with the other-write bit. NULL on finite content:
+  truncation is refused (`Operation not permitted`), never silently accepted.
+  Nodes flagged `E9P_NF_CMD` (see below) never reach it.
+- `open` receives the Topen mode with OTRUNC and ORCLOSE cleared. For
+  Topen|OTRUNC the order is: permission/kind checks, `open`, then `truncate(0)`.
+  If `truncate` fails the core calls `clunk` (undoing the open) and returns
+  the error, leaving the fid unopened. Open plus truncate is not atomic: a
+  `truncate` that fails midway may have changed content, and a concurrent
+  user of the same node can observe the opened-but-not-yet-truncated state
+  (the core is synchronous; this matters only if providers share state
+  between sessions on different threads).
+- `e9p_node.flags` (appended; 0 = finite content). `E9P_NF_CMD` marks a
+  command/state resource with no stored content (`led`, `sink`): truncation to
+  length 0 is an explicit successful no-op without calling `truncate`; other
+  lengths give `wstat prohibited`. `e9p_session_init` rejects unknown flag bits
+  and CMD on directories (`E9P_ERR_TREE`).
 - `length` (optional, appended after `truncate`; NULL keeps the earlier
   behaviour of reporting 0) supplies the length shown by `Tstat` and by
   directory entries for file nodes. Directories always report 0. It must be
@@ -203,7 +226,31 @@ rewriting callers:
 - No current API promises that 9P2000 is the only dialect; none exposes wire
   layout beyond `e9p_msg`.
 
+## Text and UTF-8
+
+All 9P strings are text and are validated as strict UTF-8 (RFC 3629) by the
+codec, on decode (malformed -> `E9P_ERR_STRING`; the session answers `protocol
+botch`) and on pack (a provider cannot emit a malformed name). Rejected:
+truncated sequences, stray continuation bytes, overlongs (`C0`, `C1`,
+`E0 80..9F`, `F0 80..8F`), surrogates (`ED A0..BF`), codepoints above
+U+10FFFF, bytes `F5..FF`. Accepted: all other well-formed sequences,
+including noncharacters. NUL inside a string is still rejected, as before.
+`e9p_session_init` applies the same check to node names and `owner`
+(`E9P_ERR_TREE` / `E9P_ERR_ARG`). Binary payloads (Tread/Twrite/Rread data)
+are never validated. `e9p_utf8_valid` is public in `e9p_codec.h`.
+
 ## Change log
+- 2026-12 (M001, **API break**): `e9p_session_init` now takes a typed
+  `e9p_session *` and `e9p_fid *` array (audit B01):
+  `init(s, fids, fid_cap, cfg, prov, ctx)` instead of `init(mem, mem_len, cfg,
+  prov, ctx, &out)`. `E9P_SESSION_MEM`, `E9P_SESSION_STORAGE` and
+  `E9P_MEM_ALIGN` removed. `e9p_node` gained a trailing `flags` field (+4
+  bytes per node on 32-bit; positional initialisers with fewer fields trigger
+  `-Wmissing-field-initializers` under `-Wextra`, add `, 0` or use designated
+  initialisers). Truncation policy unified (C07, `E9P_NF_CMD`); `open` no
+  longer sees OTRUNC. Strict UTF-8 on all strings (C08). `e9p_err_text`
+  tolerates `INT_MIN` (C09). Directory read cursor committed only on success
+  (C05). Added `e9p_utf8_valid`.
 - 2026-12-13 (P1): `e9p_provider.length` appended (optional). `Tstat` and
   directory entries report it. No existing signature changed.
 - 2026-12-13 (P2): recommended `max_fids` is 64 (32 = reduced profile). The

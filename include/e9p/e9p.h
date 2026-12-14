@@ -19,10 +19,14 @@
  * Provider callbacks must not block and must not call back into the session.
  *
  * Memory ownership
- *  - Session memory: caller provides `mem` of at least E9P_SESSION_MEM(n)
- *    bytes, aligned to E9P_MEM_ALIGN (8). It must stay valid and untouched
- *    until the session is discarded. Use E9P_SESSION_STORAGE for static
- *    allocation.
+ *  - Session memory: the caller provides two ordinary, correctly typed
+ *    objects: one `e9p_session` and an array of `e9p_fid` (capacity >=
+ *    max_fids). Declare them statically or on the stack, or obtain them from
+ *    an allocator as those types (malloc/calloc results are suitably
+ *    aligned). Do not carve them out of a byte or uint64_t buffer: that
+ *    would violate C's effective-type rules. They must stay valid and
+ *    otherwise untouched until the session is discarded. The core never
+ *    allocates. The header is usable from C99 and C++.
  *  - rx/tx buffers: owned by the caller, passed per call. The core keeps no
  *    pointer into them after e9p_session_handle() returns. The static node
  *    table and the owner string must outlive the session (flash is fine).
@@ -45,7 +49,6 @@ extern "C" {
  * core reports iounit = msize - E9P_IOHDRSZ in Ropen. */
 #define E9P_IOHDRSZ 24u
 #define E9P_NAME_MAX 255u
-#define E9P_MEM_ALIGN 8u
 
 /* ---- Error codes used between provider and core ---------------------- */
 
@@ -107,6 +110,8 @@ const char *e9p_err_text(int code);
  *  - name is non-NULL, 1..E9P_NAME_MAX bytes, without '/', not "." or "..".
  *  - sibling names are unique.
  *  - mode is E9P_DMDIR (for directories) | permission bits 0777, nothing else.
+ *  - flags contains only known E9P_NF_* bits and only on files.
+ *  - name and owner are well-formed UTF-8 (see e9p_utf8_valid).
  *
  * Permissions: there is no authentication, so every client is the same
  * principal. The core enforces ONLY the "other" bits (0004 read, 0002 write,
@@ -116,7 +121,19 @@ typedef struct e9p_node {
     uint32_t mode;
     uint16_t parent;
     uint32_t app_id;
+    uint32_t flags;     /* E9P_NF_*; 0 = finite content (appended in M001) */
 } e9p_node;
+
+/* Node flags. Truncation policy (single, enforced by the core; see
+ * "truncate" below):
+ *  - default (0): FINITE CONTENT. Truncation (Topen|OTRUNC, Twstat length)
+ *    is delegated to provider->truncate. Without that callback truncation is
+ *    refused with "Operation not permitted"; it is never silently accepted.
+ *  - E9P_NF_CMD: COMMAND/STATE resource without stored content (a write-only
+ *    sink, an actuator that takes "0"/"1"). Truncation to length 0 is an
+ *    explicit successful no-op and provider->truncate is NOT called; any
+ *    other length is refused with "wstat prohibited". */
+#define E9P_NF_CMD 0x1u
 
 /* Provider callbacks. All optional except where noted.
  *
@@ -132,20 +149,23 @@ typedef struct e9p_node {
  *        valid only during the call. Called only for nodes opened for writing.
  *        A write of count == 0 is delivered (some resources use it).
  * open:  called before a fid becomes open; return 0 to allow or -E9P_E_x.
- *        `mode` is the Topen mode with OTRUNC/ORCLOSE bits retained.
- *        OTRUNC on a synthetic file is accepted by the core and is a no-op
- *        unless the provider acts on it here.
+ *        `mode` is the Topen mode with OTRUNC and ORCLOSE cleared: truncation
+ *        is performed by the core through `truncate` AFTER open succeeds, so
+ *        a failed open has no side effect. If the truncation then fails, the
+ *        core calls `clunk` for the node (open is undone) and replies Rerror;
+ *        content may be partially truncated only if `truncate` itself failed
+ *        midway. Open plus truncate is therefore not atomic.
  * clunk: called exactly once for every fid whose open succeeded, when that
  *        fid is clunked, removed or discarded by a session reset. Never fails.
  *
- * truncate: optional, appended to the structure in 2026-12 (a provider written
- *        before it existed gets NULL). Called for a Twstat whose only live
- *        fields are length (and optionally atime/mtime): this is what the
- *        Linux client sends for open(O_TRUNC) and truncate(2); it never sends
- *        Topen with OTRUNC for them. The core has already checked that the
- *        node is a file with the "other" write bit. Return 0 or -E9P_E_x.
- *        With NULL the core accepts length 0 as a no-op and refuses other
- *        lengths ("wstat prohibited").
+ * truncate: optional. THE single truncation hook for finite content, called
+ *        for both a Twstat whose only live fields are length (and optionally
+ *        atime/mtime; what Linux sends for open(O_TRUNC) and truncate(2)) and
+ *        for Topen|OTRUNC (length 0, after `open` succeeded). The core has
+ *        already checked that the node is a file with the "other" write bit.
+ *        Return 0 or -E9P_E_x. Not called for E9P_NF_CMD nodes (no-op there).
+ *        NULL on a finite-content node: truncation is refused with
+ *        "Operation not permitted".
  * length: optional, appended after truncate. Returns the length to report in
  *        Tstat and in directory entries for a FILE node (never called for
  *        directories, which report 0). NULL: every file reports 0, the
@@ -181,7 +201,7 @@ typedef struct e9p_config {
     uint16_t max_pending; /* reserved for deferred replies; MUST be 0 now  */
 } e9p_config;
 
-/* Per-FID record (public only so memory can be sized at compile time). */
+/* Per-FID record (public only so the caller can declare the table). */
 typedef struct e9p_fid {
     uint32_t fid;
     uint32_t dir_off;  /* directory: offset the next read must use  */
@@ -203,16 +223,12 @@ typedef struct e9p_session {
     uint16_t peak_fids;
 } e9p_session;
 
-/* Bytes of caller memory needed for `max_fids` fids. Compile-time constant
- * for constant arguments. */
-#define E9P_SESSION_MEM(max_fids) \
-    (sizeof(e9p_session) + (size_t)(max_fids) * sizeof(e9p_fid))
-
-/* Statically allocate suitably aligned session memory:
- *     E9P_SESSION_STORAGE(sess_mem, 32);   // static uint64_t sess_mem[...]
- * then e9p_session_init(sess_mem, sizeof sess_mem, ...). */
-#define E9P_SESSION_STORAGE(name, max_fids) \
-    static uint64_t name[(E9P_SESSION_MEM(max_fids) + 7u) / 8u]
+/* Static allocation example (footprint: sizeof(e9p_session) +
+ * 32 * sizeof(e9p_fid)):
+ *     static e9p_session sess;
+ *     static e9p_fid fids[32];
+ *     e9p_session_init(&sess, fids, 32, &cfg, &prov, ctx);
+ */
 
 typedef enum e9p_result {
     E9P_DONE = 0,  /* reply (possibly Rerror) is in tx[0..*tx_len)      */
@@ -222,16 +238,23 @@ typedef enum e9p_result {
                       framing is lost or the call was misused           */
 } e9p_result;
 
-/* Initialise a session in caller memory.
+/* Initialise a session in caller-provided typed objects.
  *   E9P_ERR_ARG    NULL pointers, msize_max < E9P_MSIZE_MIN,
  *                  max_fids == 0, max_pending != 0
- *   E9P_ERR_ALIGN  mem not aligned to E9P_MEM_ALIGN
- *   E9P_ERR_NOSPACE mem_len < E9P_SESSION_MEM(cfg->max_fids)
+ *   E9P_ERR_ALIGN  `s` or `fids` not suitably aligned for its type (misuse:
+ *                  the objects were not declared or allocated as their type)
+ *   E9P_ERR_NOSPACE fid_cap < cfg->max_fids
  *   E9P_ERR_TREE   node table violates the rules above
- * On success *out == mem. `prov` and its tables must outlive the session. */
-e9p_status e9p_session_init(void *mem, size_t mem_len, const e9p_config *cfg,
-                            const e9p_provider *prov, void *ctx,
-                            e9p_session **out);
+ * Both objects are zeroed (only max_fids entries of `fids` are used and
+ * cleared). Re-initialising a live session discards it WITHOUT calling the
+ * provider's clunk; call e9p_session_reset first. `prov` and its tables must
+ * outlive the session. On error the objects are left unmodified.
+ *
+ * API change (M001): replaces init(void *mem, size_t mem_len, ..., out);
+ * E9P_SESSION_MEM, E9P_SESSION_STORAGE and E9P_MEM_ALIGN were removed. */
+e9p_status e9p_session_init(e9p_session *s, e9p_fid *fids, size_t fid_cap,
+                            const e9p_config *cfg, const e9p_provider *prov,
+                            void *ctx);
 
 /* Discard all session state, as Tversion does: every fid is clunked (the
  * provider's clunk is called for open ones) and the session returns to the

@@ -9,18 +9,18 @@
 #define DIR_RX (E9P_DMDIR | 0555)
 
 static const e9p_node nodes[] = {
-    [SYNTH_ROOT]    = {"/",       DIR_RX,               0,            SYNTH_ROOT},
-    [SYNTH_VERSION] = {"version", 0444,                 SYNTH_ROOT,   SYNTH_VERSION},
-    [SYNTH_STATUS]  = {"status",  0444,                 SYNTH_ROOT,   SYNTH_STATUS},
-    [SYNTH_GPIO]    = {"gpio",    DIR_RX,               SYNTH_ROOT,   SYNTH_GPIO},
-    [SYNTH_LED]     = {"led",     0666,                 SYNTH_GPIO,   SYNTH_LED},
-    [SYNTH_BUTTON]  = {"button",  0444,                 SYNTH_GPIO,   SYNTH_BUTTON},
-    [SYNTH_SCRATCH] = {"scratch", 0666,                 SYNTH_ROOT,   SYNTH_SCRATCH},
-    [SYNTH_PATTERN] = {"pattern", 0444,                 SYNTH_ROOT,   SYNTH_PATTERN},
-    [SYNTH_SINK]    = {"sink",    0222,                 SYNTH_ROOT,   SYNTH_SINK},
-    [SYNTH_SECRET]  = {"secret",  0600,                 SYNTH_ROOT,   SYNTH_SECRET},
-    [SYNTH_PRIVATE] = {"private", E9P_DMDIR | 0700,     SYNTH_ROOT,   SYNTH_PRIVATE},
-    [SYNTH_INSIDE]  = {"inside",  0644,                 SYNTH_PRIVATE, SYNTH_INSIDE},
+    [SYNTH_ROOT]    = {"/",       DIR_RX,               0,            SYNTH_ROOT, 0},
+    [SYNTH_VERSION] = {"version", 0444,                 SYNTH_ROOT,   SYNTH_VERSION, 0},
+    [SYNTH_STATUS]  = {"status",  0444,                 SYNTH_ROOT,   SYNTH_STATUS, 0},
+    [SYNTH_GPIO]    = {"gpio",    DIR_RX,               SYNTH_ROOT,   SYNTH_GPIO, 0},
+    [SYNTH_LED]     = {"led",     0666,                 SYNTH_GPIO,   SYNTH_LED, E9P_NF_CMD},
+    [SYNTH_BUTTON]  = {"button",  0444,                 SYNTH_GPIO,   SYNTH_BUTTON, 0},
+    [SYNTH_SCRATCH] = {"scratch", 0666,                 SYNTH_ROOT,   SYNTH_SCRATCH, 0},
+    [SYNTH_PATTERN] = {"pattern", 0444,                 SYNTH_ROOT,   SYNTH_PATTERN, 0},
+    [SYNTH_SINK]    = {"sink",    0222,                 SYNTH_ROOT,   SYNTH_SINK, E9P_NF_CMD},
+    [SYNTH_SECRET]  = {"secret",  0600,                 SYNTH_ROOT,   SYNTH_SECRET, 0},
+    [SYNTH_PRIVATE] = {"private", E9P_DMDIR | 0700,     SYNTH_ROOT,   SYNTH_PRIVATE, 0},
+    [SYNTH_INSIDE]  = {"inside",  0644,                 SYNTH_PRIVATE, SYNTH_INSIDE, 0},
 };
 
 static const char version_text[] = "embedded-9p synth 0\n";
@@ -128,6 +128,8 @@ static int32_t p_write(void *ctx, const e9p_node *n, uint64_t off,
         return (int32_t)count;
     case SYNTH_SCRATCH: {
         uint64_t end;
+        if (count == 0) /* empty write: no data, so no change of content/length */
+            return 0;
         if (off >= SYNTH_SCRATCH_MAX)
             return count ? -E9P_E_NOSPC : 0;
         if (off + count > SYNTH_SCRATCH_MAX)
@@ -152,9 +154,9 @@ static int32_t p_write(void *ctx, const e9p_node *n, uint64_t off,
 static int32_t p_open(void *ctx, const e9p_node *n, uint8_t mode)
 {
     synth *s = ctx;
+    (void)n;
+    (void)mode; /* the core handles OTRUNC through p_truncate */
     s->opens++;
-    if (n->app_id == SYNTH_SCRATCH && (mode & E9P_OTRUNC))
-        s->scratch_len = 0;
     return 0;
 }
 
@@ -187,22 +189,21 @@ static uint64_t p_length(void *ctx, const e9p_node *n)
     }
 }
 
-/* Linux sends open(O_TRUNC) and truncate(2) as a Twstat with a length. Only
- * scratch holds data; for the other writable nodes length 0 means "start
- * from nothing", which is already true of a command or a sink. */
+/* Single truncation hook (Topen|OTRUNC and Twstat length both land here).
+ * Only scratch holds finite mutable content; led and sink are E9P_NF_CMD and
+ * never reach this callback; every other node is read-only. */
 static int32_t p_truncate(void *ctx, const e9p_node *n, uint64_t length)
 {
     synth *s = ctx;
-    if (n->app_id == SYNTH_SCRATCH) {
-        if (length > SYNTH_SCRATCH_MAX)
-            return -E9P_E_NOSPC;
-        if (length > s->scratch_len)
-            memset(s->scratch + s->scratch_len, 0,
-                   (size_t)length - s->scratch_len);
-        s->scratch_len = (uint32_t)length;
-        return 0;
-    }
-    return length == 0 ? 0 : -E9P_E_INVAL;
+    if (n->app_id != SYNTH_SCRATCH)
+        return -E9P_E_PERM;
+    if (length > SYNTH_SCRATCH_MAX)
+        return -E9P_E_NOSPC;
+    if (length > s->scratch_len)
+        memset(s->scratch + s->scratch_len, 0,
+               (size_t)length - s->scratch_len);
+    s->scratch_len = (uint32_t)length;
+    return 0;
 }
 
 const e9p_provider synth_provider = {

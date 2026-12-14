@@ -103,13 +103,24 @@ typedef enum e9p_status {
     E9P_ERR_SIZE,     /* size field != length, < header, or > E9P_MAX_FRAME*/
     E9P_ERR_TYPE,     /* unknown or unsupported message type               */
     E9P_ERR_TRAILING, /* bytes left after the last field                   */
-    E9P_ERR_STRING,   /* string contains NUL                               */
+    E9P_ERR_STRING,   /* string contains NUL or is not well-formed UTF-8   */
     E9P_ERR_LIMIT,    /* nwname/nwqid > E9P_MAXWELEM                       */
     E9P_ERR_STAT,     /* stat internal size inconsistent                   */
     E9P_ERR_NOSPACE,  /* output/session memory too small                   */
     E9P_ERR_ALIGN,    /* caller-provided memory is misaligned (session)    */
     E9P_ERR_TREE      /* invalid static resource tree (session init)       */
 } e9p_status;
+
+/* Strict UTF-8 validation (RFC 3629): rejects truncated sequences, stray
+ * continuation bytes, overlong forms (C0, C1, E0 80..9F, F0 80..8F),
+ * surrogates (U+D800..DFFF) and codepoints above U+10FFFF. Noncharacters
+ * such as U+FFFE are accepted. NUL (0x00) is valid UTF-8 here; the codec
+ * rejects NUL separately. Returns 1 if valid (also for len == 0), else 0.
+ * Applied by the codec to every 9P string (version, uname, aname, wname,
+ * ename, names and owners in stat, Tcreate name), both when decoding and
+ * when packing, and by e9p_session_init to provider node names and owner.
+ * It is NOT applied to binary payloads (Tread/Twrite/Rread data). */
+int e9p_utf8_valid(const char *p, size_t len);
 
 /* Short constant name for diagnostics ("E9P_ERR_SHORT"). Never NULL. */
 const char *e9p_status_name(e9p_status s);

@@ -2,6 +2,9 @@
 /* e9p_core.c - 9P2000 session state machine. See include/e9p/e9p.h. */
 #include "e9p/e9p.h"
 
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #define F_USED 0x01u
@@ -45,7 +48,7 @@ typedef char err_table_size_check
 const char *e9p_err_text(int code)
 {
     if (code < 0)
-        code = -code;
+        code = (code == INT_MIN) ? 0 : -code; /* -INT_MIN overflows: unknown */
     if (code <= 0 || code >= (int)E9P__COUNT)
         return err_text[E9P_E_IO];
     return err_text[code];
@@ -63,6 +66,8 @@ static int name_ok(const char *nm)
         return 0;
     if (memchr(nm, '/', n) != NULL)
         return 0;
+    if (!e9p_utf8_valid(nm, n))
+        return 0;
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0)
         return 0;
     return 1;
@@ -78,6 +83,10 @@ static int tree_ok(const e9p_provider *p)
     for (i = 0; i < p->n_nodes; i++) {
         const e9p_node *n = &p->nodes[i];
         if (n->mode & ~(E9P_DMDIR | 0777u))
+            return 0;
+        if (n->flags & ~E9P_NF_CMD)
+            return 0;
+        if ((n->flags & E9P_NF_CMD) && ((n->mode & E9P_DMDIR) || i == 0))
             return 0;
         if (i == 0)
             continue;
@@ -145,34 +154,38 @@ void e9p_session_reset(e9p_session *s)
     s->msize = 0;
 }
 
-e9p_status e9p_session_init(void *mem, size_t mem_len, const e9p_config *cfg,
-                            const e9p_provider *prov, void *ctx,
-                            e9p_session **out)
-{
-    e9p_session *s;
+/* Alignment probes: portable C99 way to learn a type's alignment. */
+typedef struct { char c; e9p_session v; } align_session;
+typedef struct { char c; e9p_fid v; } align_fid;
 
-    if (mem == NULL || cfg == NULL || prov == NULL || out == NULL)
+e9p_status e9p_session_init(e9p_session *s, e9p_fid *fids, size_t fid_cap,
+                            const e9p_config *cfg, const e9p_provider *prov,
+                            void *ctx)
+{
+    if (s == NULL || fids == NULL || cfg == NULL || prov == NULL)
         return E9P_ERR_ARG;
     if (cfg->msize_max < E9P_MSIZE_MIN || cfg->msize_max > E9P_MAX_FRAME ||
         cfg->max_fids == 0 || cfg->max_pending != 0)
         return E9P_ERR_ARG;
-    if (prov->owner != NULL && strlen(prov->owner) > E9P_NAME_MAX)
+    if (prov->owner != NULL &&
+        (strlen(prov->owner) > E9P_NAME_MAX ||
+         !e9p_utf8_valid(prov->owner, strlen(prov->owner))))
         return E9P_ERR_ARG;
-    if (((uintptr_t)mem % E9P_MEM_ALIGN) != 0)
+    if (((uintptr_t)s % offsetof(align_session, v)) != 0 ||
+        ((uintptr_t)fids % offsetof(align_fid, v)) != 0)
         return E9P_ERR_ALIGN;
-    if (mem_len < E9P_SESSION_MEM(cfg->max_fids))
+    if (fid_cap < cfg->max_fids)
         return E9P_ERR_NOSPACE;
     if (!tree_ok(prov))
         return E9P_ERR_TREE;
 
-    memset(mem, 0, E9P_SESSION_MEM(cfg->max_fids));
-    s = (e9p_session *)mem;
+    memset(fids, 0, (size_t)cfg->max_fids * sizeof *fids);
+    memset(s, 0, sizeof *s);
     s->prov = prov;
     s->ctx = ctx;
-    s->fids = (e9p_fid *)((uint8_t *)mem + sizeof(e9p_session));
+    s->fids = fids;
     s->msize_max = cfg->msize_max;
     s->max_fids = cfg->max_fids;
-    *out = s;
     return E9P_OK;
 }
 
@@ -414,6 +427,18 @@ static e9p_result h_walk(rq *q)
     return put_reply(q);
 }
 
+/* The one truncation policy (see E9P_NF_CMD in e9p.h). Permissions and
+ * file-ness are checked by the callers. Returns 0 or -E9P_E_x. */
+static int32_t do_truncate(const e9p_session *s, const e9p_node *n,
+                           uint64_t length)
+{
+    if (n->flags & E9P_NF_CMD)
+        return length == 0 ? 0 : -E9P_E_WSTAT;
+    if (s->prov->truncate == NULL)
+        return -E9P_E_PERM;
+    return s->prov->truncate(s->ctx, n, length);
+}
+
 static e9p_result h_open(rq *q)
 {
     e9p_session *s = q->s;
@@ -446,10 +471,22 @@ static e9p_result h_open(rq *q)
     if (acc == E9P_OEXEC && !perm_ok(n, 01u))
         return put_err(q, E9P_E_ACCES);
 
+    /* Refuse an impossible truncation before any callback runs. */
+    if (trunc && !(n->flags & E9P_NF_CMD) && s->prov->truncate == NULL)
+        return put_err(q, E9P_E_PERM);
+
     if (s->prov->open) {
-        rc = s->prov->open(s->ctx, n, mode);
+        rc = s->prov->open(s->ctx, n, (uint8_t)(mode & 0x03u));
         if (rc < 0)
             return put_err(q, (int)rc);
+    }
+    if (trunc) {
+        rc = do_truncate(s, n, 0);
+        if (rc < 0) {
+            if (s->prov->clunk) /* undo the successful open */
+                s->prov->clunk(s->ctx, n);
+            return put_err(q, (int)rc);
+        }
     }
 
     fl = F_OPEN;
@@ -475,15 +512,21 @@ static e9p_result dir_read(rq *q, e9p_fid *f, uint64_t off, uint32_t cnt)
     uint8_t *data = q->tx + E9P_RREAD_DATA_OFF;
     uint32_t used = 0;
     uint16_t idx;
+    uint32_t base;
 
+    /* The cursor is committed only once the reply is built, so a refused
+     * read (Rerror) leaves the previous position intact and the client can
+     * continue where it was. */
     if (off == 0) {
-        f->dir_idx = 1;
-        f->dir_off = 0;
-    } else if (off != f->dir_off) {
+        idx = 1;
+        base = 0;
+    } else if (off == f->dir_off) {
+        idx = f->dir_idx;
+        base = f->dir_off;
+    } else {
         return put_err(q, E9P_E_BADDIROFF);
     }
 
-    idx = f->dir_idx;
     while (idx < s->prov->n_nodes) {
         e9p_stat st;
         size_t sz;
@@ -500,13 +543,17 @@ static e9p_result dir_read(rq *q, e9p_fid *f, uint64_t off, uint32_t cnt)
         used += (uint32_t)sz;
         idx++;
     }
-    f->dir_idx = idx;
-    f->dir_off += used;
-
     reply_begin(q, E9P_RREAD);
     q->r->u.rread.count = used;
     q->r->u.rread.data = data;
-    return put_reply(q);
+    {
+        e9p_result res = put_reply(q);
+        if (q->r->type == E9P_RREAD) { /* not replaced by an Rerror */
+            f->dir_idx = idx;
+            f->dir_off = base + used;
+        }
+        return res;
+    }
 }
 
 static e9p_result h_read(rq *q)
@@ -635,12 +682,10 @@ static e9p_result h_wstat(rq *q)
             return put_err(q, E9P_E_WSTAT);
         if (!perm_ok(n, 02u))
             return put_err(q, E9P_E_ACCES);
-        if (s->prov->truncate) {
-            int32_t rc = s->prov->truncate(s->ctx, n, t->length);
+        {
+            int32_t rc = do_truncate(s, n, t->length);
             if (rc < 0)
                 return put_err(q, (int)rc);
-        } else if (t->length != 0) {
-            return put_err(q, E9P_E_WSTAT);
         }
     } else if (!wstat_is_blank(t)) {
         return put_err(q, E9P_E_WSTAT);

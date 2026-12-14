@@ -98,6 +98,47 @@ static uint64_t rd64(rd *r)
     return lo | (hi << 32);
 }
 
+int e9p_utf8_valid(const char *p, size_t len)
+{
+    const uint8_t *s = (const uint8_t *)p;
+    size_t i = 0;
+    if (len != 0 && p == NULL)
+        return 0;
+    while (i < len) {
+        uint8_t c = s[i];
+        size_t n;
+        uint8_t lo = 0x80, hi = 0xBF; /* allowed range of the 2nd byte */
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        if (c >= 0xC2 && c <= 0xDF) {
+            n = 1;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            n = 2;
+            if (c == 0xE0)
+                lo = 0xA0; /* no overlong */
+            else if (c == 0xED)
+                hi = 0x9F; /* no surrogates */
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            n = 3;
+            if (c == 0xF0)
+                lo = 0x90; /* no overlong */
+            else if (c == 0xF4)
+                hi = 0x8F; /* <= U+10FFFF */
+        } else {
+            return 0; /* stray continuation, C0, C1, F5..FF */
+        }
+        if (len - i <= n || s[i + 1] < lo || s[i + 1] > hi)
+            return 0;
+        for (size_t k = 2; k <= n; k++)
+            if ((s[i + k] & 0xC0u) != 0x80u)
+                return 0;
+        i += n + 1;
+    }
+    return 1;
+}
+
 static e9p_str rd_str(rd *r)
 {
     e9p_str s;
@@ -106,7 +147,8 @@ static e9p_str rd_str(rd *r)
     s.len = 0;
     if (!rd_need(r, len))
         return s;
-    if (len != 0 && memchr(r->p, 0, len) != NULL) {
+    if (len != 0 && (memchr(r->p, 0, len) != NULL ||
+                     !e9p_utf8_valid((const char *)r->p, len))) {
         r->err = E9P_ERR_STRING;
         return s;
     }
@@ -438,7 +480,7 @@ static void wr_str(wr *w, e9p_str s)
             w->err = E9P_ERR_ARG;
             return;
         }
-        if (memchr(s.p, 0, s.len) != NULL) {
+        if (memchr(s.p, 0, s.len) != NULL || !e9p_utf8_valid(s.p, s.len)) {
             w->err = E9P_ERR_STRING;
             return;
         }

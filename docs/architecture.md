@@ -39,7 +39,7 @@ Rerror text comes from the Linux client's errno table so v9fs reports the intend
 The core is connection-agnostic. Admission, keepalive and eviction policy are transport configuration; the default must not let a new connection cut off a working session. See docs/transport.md.
 
 ## AD-011: Caller-owned memory
-The session lives in caller-provided, aligned memory sized by `E9P_SESSION_MEM`. No allocation, no globals.
+The session lives in caller-provided, correctly typed objects (`e9p_session` plus an `e9p_fid` array); no byte-buffer carving. No allocation, no globals.
 
 ## Acceptance sequence
 

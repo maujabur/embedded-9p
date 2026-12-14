@@ -30,7 +30,7 @@ project, no linking, no flashing. Commands: `<triplet>-gcc ... -c` and
 |---|---|---|
 | `e9p_session` | 28 | 40 |
 | `e9p_fid` | 16 | 16 |
-| `e9p_node` (flash) | 16 | 24 |
+| `e9p_node` (flash) | 16 (20 after M001 `flags`) | 24 (unchanged: fits existing padding) |
 | `e9p_provider` (flash) | 28 | 56 |
 | `e9p_msg` | 272 | 280 |
 | `e9p_stat` | 80 | 112 |
@@ -45,7 +45,7 @@ Measured with `nm -S` on a probe object.
 |---|---|---|
 | rx buffer | `M` | design |
 | tx buffer | `M` | design |
-| session memory | `28 + 16 x max_fids` (`E9P_SESSION_MEM`): 1052 for 64 fids (recommended), 540 for 32 fids (reduced profile) | computed from measured sizes |
+| session memory | `sizeof(e9p_session) + max_fids x sizeof(e9p_fid)` = `28 + 16 x max_fids` on 32-bit (unchanged by M001; no macro, the caller declares the typed objects): 1052 for 64 fids (recommended), 540 for 32 fids (reduced profile) | computed from measured sizes |
 | handler stack | about 1.1 KiB | see below |
 
 Total for `M = 4096`, 64 fids (recommended): 8192 + 1052 = **9244 bytes
