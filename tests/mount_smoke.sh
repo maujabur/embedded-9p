@@ -17,11 +17,22 @@
 # without the length callback (the pre-P1 behaviour); results are then only
 # recorded, not judged.
 #
+# Phase "m002" is the post-M001/M002 validation list (setup window, established
+# idle, M001-R cases, invalid names); see docs/linux-mount-m002.md. Run it with
+# SERVER_ARGS containing --setup-ms 3000 so that the window is short.
+#
+# Negative tests (expect_errno) pass only for the INTENDED errno, with server
+# evidence, a surviving session and unchanged state: a timeout, a disconnect or
+# a local failure can no longer pass as "expected denial" (audit C10). The
+# oracle is unit-tested without privileges by tests/test_errno_oracle.sh.
+#
 # Environment: PORT (default 5640), MNT (default /mnt/e9p), OUT (log dir).
 # Exit status: 0 only if every check passed.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/tests/lib_errno_oracle.sh"
+. "$ROOT/tests/lib_env.sh"
 PORT=${PORT:-5640}
 MNT=${MNT:-/mnt/e9p}
 OUT=${OUT:-$ROOT/build/mount-run}
@@ -31,12 +42,15 @@ PHASE=functional
 MSIZE=${MSIZE:-8192}
 SERVER_ARGS=${SERVER_ARGS:-"--conns 4 --waiting 1 --grace-ms 3000"}
 while getopts "o:p:" o; do case $o in o) EXTRA=",$OPTARG";; p) PHASE=$OPTARG;; *) exit 2;; esac; done
-case $PHASE in functional|recovery|length) ;; *) echo "bad phase"; exit 2;; esac
+case $PHASE in functional|recovery|length|m002) ;; *) echo "bad phase"; exit 2;; esac
 
 LEN_ON=1; case "$SERVER_ARGS" in *--no-length*) LEN_ON=0;; esac
 MOUNT_OPTS="trans=tcp,port=$PORT,version=9p2000,cache=none,msize=$MSIZE$EXTRA"
 pass=0; fail=0; SPID=""
 mkdir -p "$OUT"; : > "$OUT/results.txt"
+LOG=$OUT/server.log           # server -v log: Rerror/admit evidence for the oracle
+# shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
+PROBE=$ROOT/build/plain/errno_probe
 
 say()   { printf '%s\n' "$*" | tee -a "$OUT/results.txt"; }
 ok()    { pass=$((pass+1)); say "PASS  $1"; }
@@ -46,10 +60,11 @@ run()   { if declare -F "$1" >/dev/null; then "$@"; else timeout 30 "$@"; fi; }
 # check DESC CMD...   passes when the command exits 0
 check() { local d=$1 out; shift
           if out=$(run "$@" 2>&1); then ok "$d"; else bad "$d" "${out//$'\n'/ | }"; return 1; fi; }
-# refuse DESC CMD...  passes when the command FAILS (an expected denial)
-refuse() { local d=$1 out; shift
-           if out=$(run "$@" 2>&1); then bad "$d" "unexpectedly succeeded"; return 1
-           else ok "$d  (${out//$'\n'/ | })"; fi; }
+# Negative tests use expect_errno/observe_errno (tests/lib_errno_oracle.sh);
+# the old refuse(), which accepted ANY failure including timeouts, is gone.
+alive() { [ "$(timeout 10 cat "$MNT/version" 2>/dev/null)" = "embedded-9p synth 0" ]; }
+# shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
+ALIVE=alive
 # Every test below writes: never let one run outside a real 9p mount.
 require_mounted() { grep -q " $MNT 9p " /proc/mounts || { say "ABORT: $MNT is not a 9p mount"; exit 1; }; }
 eq()    { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2' want '$3'"; fi; }
@@ -79,12 +94,10 @@ trap 'exit 130' INT TERM
 if grep -q " $MNT " /proc/mounts; then echo "$MNT is already a mount point"; exit 1; fi
 if [ -d "$MNT" ] && [ -n "$(ls -A "$MNT" 2>/dev/null)" ]; then echo "$MNT is not empty"; exit 1; fi
 if ss -ltn | grep -q ":$PORT "; then echo "TCP port $PORT is in use"; exit 1; fi
-make -C "$ROOT" BUILD=build/plain CFLAGS="-O2 -g" server >/dev/null || { echo "build failed"; exit 1; }
+make -C "$ROOT" BUILD=build/plain CFLAGS="-O2 -g" server errno_probe >/dev/null || { echo "build failed"; exit 1; }
 
 say "== environment"
-say "kernel: $(uname -srvm)"
-say "date:   $(date -u +%FT%TZ)"
-say "git:    $(git -C "$ROOT" rev-parse --short HEAD)"
+record_env
 say "phase:  $PHASE"
 say "mount:  mount -t 9p 127.0.0.1 $MNT -o $MOUNT_OPTS"
 say "server: $BIN --port $PORT $SERVER_ARGS"
@@ -98,6 +111,14 @@ check "mount" do_mount || exit 1
 say "$(grep " $MNT " /proc/mounts)"
 require_mounted
 ok "mount appears as 9p"
+# M04: three different msize values, never conflated. The kernel rewrites its
+# msize option to the NEGOTIATED value, so /proc/mounts is the effective one.
+SERVER_MAX=$(sed -n 's/.*server_max_msize=\([0-9]*\).*/\1/p' "$OUT/server.log" | head -n 1)
+NEGOTIATED=$(grep " $MNT 9p " /proc/mounts | sed -n 's/.*[ ,]msize=\([0-9]*\).*/\1/p' | head -n 1)
+MSIZE_DESC="client_requested_msize=$MSIZE server_max_msize=${SERVER_MAX:-unknown} negotiated_msize=${NEGOTIATED:-unknown}"
+say "INFO  $MSIZE_DESC"
+say "INFO  effective mount options: $(grep " $MNT 9p " /proc/mounts | cut -d' ' -f4)"
+say "INFO  server settings: $(grep -m1 '^listening on\|listening on' "$OUT/server.log")"
 
 if [ "$PHASE" = functional ]; then
 say "== ls / stat"
@@ -124,12 +145,12 @@ sys.stdout.buffer.write(bytes(((o*31) ^ (o>>8) ^ (o>>16)) & 0xff for o in range(
 eq "cat pattern 1 MiB md5" "$(cat "$MNT/pattern" | md5sum | cut -d' ' -f1)" "$exp"
 n0=$(grep -c "T116" "$OUT/server.log")
 cat "$MNT/pattern" > /dev/null
-say "INFO  1 MiB cat took $(( $(grep -c "T116" "$OUT/server.log") - n0 )) Tread frames (msize=$MSIZE)"
+say "INFO  1 MiB cat took $(( $(grep -c "T116" "$OUT/server.log") - n0 )) Tread frames ($MSIZE_DESC)"
 n0=$(grep -c "T116" "$OUT/server.log")
 dd if="$MNT/pattern" of=/dev/null bs=1M 2>/dev/null
-say "INFO  dd bs=1M took $(( $(grep -c "T116" "$OUT/server.log") - n0 )) Tread frames"
+say "INFO  dd bs=1M took $(( $(grep -c "T116" "$OUT/server.log") - n0 )) Tread frames ($MSIZE_DESC)"
 t0=$(date +%s.%N); cat "$MNT/pattern" >/dev/null; t1=$(date +%s.%N)
-say "INFO  1 MiB cat wall time: $(echo "$t1 - $t0" | bc) s (msize=$MSIZE)"
+say "INFO  1 MiB cat wall time: $(echo "$t1 - $t0" | bc) s ($MSIZE_DESC)"
 eq "dd bs=512 pattern md5" "$(dd if="$MNT/pattern" bs=512 2>/dev/null | md5sum | cut -d' ' -f1)" "$exp"
 eq "dd bs=1M pattern md5" "$(dd if="$MNT/pattern" bs=1M 2>/dev/null | md5sum | cut -d' ' -f1)" "$exp"
 eq "dd bs=7 count=3 skip=2 (offset reads)" "$(dd if="$MNT/version" bs=7 skip=2 count=3 2>/dev/null)" "$(printf 'embedded-9p synth 0\n' | dd bs=7 skip=2 count=3 2>/dev/null)"
@@ -139,7 +160,10 @@ check "echo 1 > led" bash -c "echo 1 > '$MNT/gpio/led'"
 eq "led reads back 1" "$(cat "$MNT/gpio/led")" "1"
 check "echo 0 > led" bash -c "echo 0 > '$MNT/gpio/led'"
 eq "led reads back 0" "$(cat "$MNT/gpio/led")" "0"
-refuse "echo 2 > led is rejected" bash -c "echo 2 > '$MNT/gpio/led'"
+# The kernel maps the server's "Invalid argument" to EIO (measured, kernel
+# 6.12, docs/results/functional-64fids.txt); the Rerror text in the server log
+# is what ties that EIO to the server's refusal and not to a failed link.
+STATE_CMD='cat "$MNT/gpio/led"' expect_errno "echo 2 > led is rejected" EIO "Invalid argument" open "$MNT/gpio/led" wronly,trunc $'2\n'
 eq "led unchanged after bad write" "$(cat "$MNT/gpio/led")" "0"
 check "echo hello > scratch" bash -c "echo hello > '$MNT/scratch'"
 eq "scratch reads back" "$(cat "$MNT/scratch")" "hello"
@@ -150,13 +174,15 @@ say "INFO  scratch after append: $(tr '\n' '|' < "$MNT/scratch")"
 head -c 16384 /dev/urandom > "$OUT/rand16k"
 check "dd 16 KiB into scratch" dd if="$OUT/rand16k" of="$MNT/scratch" bs=4096 2>/dev/null
 check "16 KiB scratch round trip" cmp "$OUT/rand16k" "$MNT/scratch"
-refuse "write past scratch capacity" bash -c "dd if=/dev/zero of='$MNT/scratch' bs=4096 count=5 2>&1"
+STATE_CMD='md5sum < "$MNT/scratch"' expect_errno "write at scratch capacity" ENOSPC "No space left on device" pwrite "$MNT/scratch" 16384 4096
 check "write to sink" bash -c "head -c 100000 /dev/zero > '$MNT/sink'"
 
 say "== rejected writes leave state unchanged"
 echo 1 > "$MNT/gpio/led"
-for bad in "11" "x" "10" ""; do printf '%s' "$bad" > "$MNT/gpio/led" 2>/dev/null; done
-printf '1\n\n' > "$MNT/gpio/led" 2>/dev/null
+for badv in "11" "x" "10" $'1\n\n'; do
+  STATE_CMD='cat "$MNT/gpio/led"' expect_errno "rejected led write '${badv//$'\n'/\\n}'" EIO "Invalid argument" open "$MNT/gpio/led" wronly,trunc "$badv"
+done
+check "empty rewrite of led is accepted (open O_TRUNC, no data)" bash -c "printf '' > '$MNT/gpio/led'"
 eq "led still 1 after rejected writes" "$(cat "$MNT/gpio/led")" "1"
 echo 0 > "$MNT/gpio/led"
 head -c 100 /dev/urandom > "$OUT/r100"; cat "$OUT/r100" > "$MNT/scratch"
@@ -172,23 +198,27 @@ eq "pwd in gpio" "$(cd "$MNT/gpio" && pwd -P)" "$MNT/gpio"
 eq "cd ../gpio/.." "$(cd "$MNT/gpio/../gpio/.." && pwd -P)" "$MNT"
 eq "cd .. above mount root" "$(cd "$MNT" && cd .. && pwd -P)" "$(dirname "$MNT")"
 eq "path with .. in the middle" "$(cat "$MNT/gpio/../version")" "embedded-9p synth 0"
-refuse "cd into a file" bash -c "cd '$MNT/version'"
-refuse "ls missing file" ls "$MNT/nothere"
+expect_errno "cd into a file" ENOTDIR - chdir "$MNT/version"
+expect_errno "stat missing file" ENOENT - stat "$MNT/nothere"
 
 say "== permissions (as $(id -un))"
-refuse "write to read-only file"  bash -c "echo x > '$MNT/version'"
-refuse "read 0600 file"           cat "$MNT/secret"
-refuse "list unsearchable dir"    ls "$MNT/private"
-refuse "read file in 0700 dir"    cat "$MNT/private/inside"
-refuse "read a write-only file"   cat "$MNT/sink"
-refuse "touch new file (create)"  touch "$MNT/newfile"
-refuse "mkdir"                    mkdir "$MNT/newdir"
-refuse "rm"                       rm "$MNT/scratch"
-refuse "chmod"                    chmod 600 "$MNT/scratch"
+# Errnos below are the ones measured in docs/results/functional-*.txt. For an
+# ordinary user the kernel may refuse before the server is asked, so no Rerror
+# is demanded ("-"); the state and survival checks still apply.
+STATE_CMD='cat "$MNT/version"' expect_errno "write to read-only file"  EACCES - open "$MNT/version" wronly,creat,trunc
+expect_errno "read 0600 file"           EACCES - read "$MNT/secret"
+expect_errno "list unsearchable dir"    EACCES - opendir "$MNT/private"
+expect_errno "read file in 0700 dir"    EACCES - read "$MNT/private/inside"
+expect_errno "read a write-only file"   EACCES - read "$MNT/sink"
+expect_errno "touch new file (create)"  EACCES - open "$MNT/newfile" wronly,creat
+expect_errno "mkdir"                    EACCES - mkdir "$MNT/newdir"
+STATE_CMD='md5sum < "$MNT/scratch"' expect_errno "rm" EACCES - unlink "$MNT/scratch"
+STATE_CMD='stat -c %a "$MNT/scratch"' expect_errno "chmod" EPERM - chmod "$MNT/scratch" 600
 say "== permissions (as root: kernel allows, the SERVER must refuse)"
-refuse "root reads 0600 file"     sudo cat "$MNT/secret"
-refuse "root lists unsearchable"  sudo ls "$MNT/private"
-refuse "root writes read-only"    sudo bash -c "echo x > '$MNT/version'"
+# Here the refusal can only come from the server: demand its Rerror text.
+PROBE_PREFIX=sudo expect_errno "root reads 0600 file"     EACCES "permission denied" read "$MNT/secret"
+PROBE_PREFIX=sudo expect_errno "root lists unsearchable"  EACCES "permission denied" opendir "$MNT/private"
+STATE_CMD='cat "$MNT/version"' PROBE_PREFIX=sudo expect_errno "root writes read-only" EACCES "permission denied" open "$MNT/version" wronly,creat,trunc
 
 say "== fsync"
 check "fsync on scratch (python os.fsync)" python3 -c "
@@ -336,6 +366,69 @@ say "INFO  tail -f status (5 s): $(tr '\n' '|' < "$OUT/tailf.status")"
 timeout 4 tail -f "$MNT/version" > "$OUT/tailf.version" 2>&1
 say "INFO  tail -f version (4 s): $(tr '\n' '|' < "$OUT/tailf.version")"
 say "INFO  final status: $(cat "$MNT/status")"
+fi
+
+if [ "$PHASE" = m002 ]; then
+# Post-M001/M002 validation (docs/linux-mount-m002.md). NOT yet run: needs 00i's
+# authorization for mount/umount. Start the server with a short setup window:
+#   SERVER_ARGS="--conns 4 --waiting 1 --grace-ms 3000 --setup-ms 3000"
+SETUP_MS=$(sed -n 's/.*setup=\([0-9]*\)ms.*/\1/p' "$OUT/server.log" | head -n 1)
+say "INFO  server setup window: ${SETUP_MS:-unknown} ms"
+case ${SETUP_MS:-0} in ''|0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) say "ABORT: phase m002 needs --setup-ms >= 1000"; exit 1;; esac
+WAIT_S=$(( SETUP_MS / 1000 + 3 ))
+
+say "== B03: established mount idles beyond the setup window"
+check "version reads before idling" test "$(cat "$MNT/version")" = "embedded-9p synth 0"
+sleep "$WAIT_S"
+eq "mount still works after ${WAIT_S}s idle (window ${SETUP_MS} ms)" "$(timeout 10 cat "$MNT/version")" "embedded-9p synth 0"
+eq "no setup deadline fired for the mount" "$(grep -c 'setup deadline expired' "$LOG")" "0"
+
+say "== B03: a silent TCP client is reaped; the mount is unaffected"
+exec 7<>"/dev/tcp/127.0.0.1/$PORT" || bad "open silent connection"
+t0=$(date +%s%3N)
+timeout $(( WAIT_S + 5 )) cat <&7 >/dev/null; rc=$?
+t1=$(date +%s%3N)
+exec 7<&- 7>&-
+eq "server closed the silent connection (cat saw EOF, not a timeout)" "$rc" "0"
+elapsed=$(( t1 - t0 ))
+say "INFO  silent connection closed after $elapsed ms (window $SETUP_MS ms)"
+if [ "$elapsed" -ge $(( SETUP_MS - 200 )) ] && [ "$elapsed" -le $(( SETUP_MS + 1500 )) ]; then ok "closed at the deadline (+/- tolerance)"; else bad "closed at the deadline" "$elapsed ms vs $SETUP_MS"; fi
+eq "exactly one setup deadline in the server log" "$(grep -c 'setup deadline expired' "$LOG")" "1"
+eq "mount unaffected by the reaped client" "$(cat "$MNT/version")" "embedded-9p synth 0"
+
+say "== M001-R: listing, redirection, short rewrite, append, truncate (with lengths)"
+eq "ls root" "$(ls "$MNT" | tr '\n' ' ')" "gpio pattern private scratch secret sink status version "
+check "echo 1 > led" bash -c "echo 1 > '$MNT/gpio/led'"
+eq "led reads 1" "$(cat "$MNT/gpio/led")" "1"
+check "echo 0 > led" bash -c "echo 0 > '$MNT/gpio/led'"
+printf 'abcdef\n' > "$MNT/scratch"
+eq "scratch size after write" "$(stat -c %s "$MNT/scratch")" "7"
+printf 'hi\n' > "$MNT/scratch"
+eq "short rewrite: content" "$(cat "$MNT/scratch")" "hi"
+eq "short rewrite: size (no stale tail)" "$(stat -c %s "$MNT/scratch")" "3"
+echo more >> "$MNT/scratch"
+eq "append: content" "$(tr '\n' '|' < "$MNT/scratch")" "hi|more|"
+eq "append: size" "$(stat -c %s "$MNT/scratch")" "8"
+truncate -s 3 "$MNT/scratch"
+eq "truncate -s 3: content" "$(tr '\n' '|' < "$MNT/scratch")" "hi|"
+eq "truncate -s 3: size" "$(stat -c %s "$MNT/scratch")" "3"
+truncate -s 6 "$MNT/scratch"
+eq "truncate -s 6 zero-fills" "$(od -An -tx1 < "$MNT/scratch" | tr -d ' \n')" "68690a000000"
+eq "truncate -s 6: size" "$(stat -c %s "$MNT/scratch")" "6"
+: > "$MNT/scratch"
+eq "': >' size" "$(stat -c %s "$MNT/scratch")" "0"
+printf 'keep\n' > "$MNT/scratch"
+# Provider obligation: a refused truncate changes neither content nor length.
+# The kernel's errno for the server's "No space left on device" is OBSERVED.
+STATE_CMD='printf "%s|" "$(cat "$MNT/scratch")" "$(stat -c %s "$MNT/scratch")"' observe_errno "truncate beyond capacity is refused" "No space left on device" truncate "$MNT/scratch" 20000
+eq "scratch kept after refused truncate: content" "$(cat "$MNT/scratch")" "keep"
+eq "scratch kept after refused truncate: size" "$(stat -c %s "$MNT/scratch")" "5"
+
+say "== M001-R: name with an invalid UTF-8 byte (errno OBSERVED, not assumed)"
+observe_errno "stat of a name with byte 0xFF" "-" stat "$MNT/bad"$'\xff'
+observe_errno "open of a name with byte 0xFF" "-" open "$MNT/bad"$'\xff' rdonly
+eq "mount works after invalid names" "$(cat "$MNT/version")" "embedded-9p synth 0"
+say "INFO  Rerror texts the server logged for those names: $(grep -o 'Rerror "[^"]*"' "$LOG" | sort | uniq -c | tr '\n' ';')"
 fi
 
 if [ "$PHASE" = recovery ]; then

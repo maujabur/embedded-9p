@@ -74,6 +74,16 @@ tests/netns_silent_loss.sh                 # silent loss, about 40 min: sudo ip 
 S2_UT="15000 5000" tests/netns_silent_loss.sh -s "S1 S2 S3 S4 S5"   # short cases, about 8 min
 ```
 
+Since M002 the scripts also record the full commit SHA, tool versions, the
+three msize values (client requested, server maximum, negotiated) and the
+effective mount options, and their negative tests assert the intended errno
+with server-side evidence (`tests/lib_errno_oracle.sh`, unit-tested without
+privileges by `tests/test_errno_oracle.sh`). The measured results below were
+produced by the earlier scripts, whose "expected denial" check accepted any
+failure; their recorded error messages remain valid evidence, their pass counts
+are not re-derived. The post-M001/M002 mount procedure (not yet executed) is in
+[linux-mount-m002.md](linux-mount-m002.md).
+
 Every write test runs only after `require_mounted` confirms a 9p mount, so a
 failed mount can never write into the plain directory underneath.
 

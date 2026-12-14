@@ -7,6 +7,8 @@
 # grace period. Needs sudo for mount/umount only. Uses a second mount point.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+say() { printf '%s\n' "$*"; }
+. "$ROOT/tests/lib_env.sh"
 PORT=${PORT:-5640}
 M1=${M1:-/mnt/e9p}
 M2=${M2:-/mnt/e9p2}
@@ -29,6 +31,10 @@ for m in "$M1" "$M2"; do
 done
 ss -ltn | grep -q ":$PORT " && { echo "port $PORT in use"; exit 1; }
 make -C "$ROOT" BUILD=build/plain CFLAGS="-O2 -g" server >/dev/null || exit 1
+say "== environment"
+record_env
+say "msize:  client_requested_msize=4096 server_max_msize=4096 (negotiated_msize: see the mount line below)"
+say "server: $BIN --port $PORT --msize 4096 --conns 1 --waiting 1 --grace-ms 3000 -v"
 sudo modprobe 9pnet_fd && sudo modprobe 9p || exit 1
 sudo mkdir -p "$M1" "$M2"
 "$BIN" --port "$PORT" --msize 4096 --conns 1 --waiting 1 --grace-ms 3000 -v 2> "$OUT/server.log" &
@@ -37,6 +43,7 @@ sleep 0.5
 O="trans=tcp,port=$PORT,version=9p2000,cache=none,msize=4096"
 sudo timeout 30 mount -t 9p 127.0.0.1 "$M1" -o "$O" || { echo "FAIL first mount"; exit 1; }
 grep -q " $M1 9p " /proc/mounts || exit 1
+say "effective mount line: $(grep " $M1 9p " /proc/mounts)"
 echo "first mount ok: $(cat "$M1/version")"
 t0=$(now_ms)
 sudo timeout 30 mount -t 9p 127.0.0.1 "$M2" -o "$O" 2> "$OUT/second.err"; rc=$?

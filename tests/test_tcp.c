@@ -806,6 +806,44 @@ static void test_truncate_failure_preserves(void)
     e9p_tcp_destroy(e.srv);
 }
 
+/* M001-R: Topen|OTRUNC (never sent by Linux, which uses the length-only
+ * Twstat) and the Twstat path must leave scratch in the same state. */
+static void test_trunc_paths_agree(void)
+{
+    env e;
+    int fd, path;
+    size_t n;
+    env_open(&e, NULL);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    for (path = 0; path < 2; path++) {
+        n = mk(tx, 110, 2, "wwhs", 1u, 10u + (uint32_t)path, 1, "scratch");
+        CHECK(rpc(&e, fd, n) == 111);
+        n = mk(tx, 112, 3, "wb", 10u + (uint32_t)path, 2); /* ORDWR */
+        CHECK(rpc(&e, fd, n) == 113);
+        n = mk(tx, 118, 4, "wqD", 10u + (uint32_t)path, (uint64_t)0, "abcdef", 6u);
+        CHECK(rpc(&e, fd, n) == 119);
+        CHECK(e.sy.scratch_len == 6 && scratch_is(&e, fd, 10u + (uint32_t)path, "abcdef"));
+        if (path == 0) { /* Topen | OTRUNC on a second fid */
+            n = mk(tx, 110, 5, "wwhs", 1u, 20u, 1, "scratch");
+            CHECK(rpc(&e, fd, n) == 111);
+            n = mk(tx, 112, 6, "wb", 20u, 0x12);
+            CHECK(rpc(&e, fd, n) == 113);
+            CHECK(e.sy.scratch_len == 0 && scratch_is(&e, fd, 20u, ""));
+            CHECK(scratch_is(&e, fd, 10u, ""));
+        } else { /* length-only Twstat */
+            n = mk_wstat_length(tx, 7, 11u, 0);
+            CHECK(rpc(&e, fd, n) == 127);
+            CHECK(e.sy.scratch_len == 0 && scratch_is(&e, fd, 11u, ""));
+        }
+        n = mk(tx, 118, 8, "wqD", 10u + (uint32_t)path, (uint64_t)0, "xy", 2u);
+        CHECK(rpc(&e, fd, n) == 119); /* both paths leave a usable file */
+        CHECK(e.sy.scratch_len == 2);
+    }
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
 static void test_shutdown_releases_fids(void)
 {
     env e;
@@ -1286,6 +1324,7 @@ int main(void)
     test_truncate_wstat();
     test_empty_write();
     test_truncate_failure_preserves();
+    test_trunc_paths_agree();
     test_shutdown_releases_fids();
     test_setup_silent_peer();
     test_setup_version_only_peer();

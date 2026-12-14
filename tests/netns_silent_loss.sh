@@ -38,6 +38,10 @@ while getopts "s:" o; do case $o in s) SCEN=$OPTARG;; *) exit 2;; esac; done
 
 mkdir -p "$OUT"; : > "$OUT/results.txt"
 say() { printf '%s\n' "$*" | tee -a "$OUT/results.txt"; }
+. "$ROOT/tests/lib_env.sh"
+say "== environment"
+record_env
+say "server: $BIN (arguments per scenario, see the log); netem/tc: $(tc -V 2>&1 | head -n 1); ip: $(ip -V 2>&1 | head -n 1)"
 now_ms() { date +%s%3N; }
 NS_MADE=0
 

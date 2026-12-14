@@ -21,9 +21,10 @@ HDRS    := $(wildcard include/e9p/*.h)
 
 TCP_OBJ := $(BUILD)/e9p_tcp.o
 EX_OBJ  := $(BUILD)/synth.o
-.PHONY: all test size clean server
+.PHONY: all test size clean server errno_probe
 all: $(BUILD)/libe9p.a
 server: $(BUILD)/e9p_synth_server
+errno_probe: $(BUILD)/errno_probe
 
 $(BUILD)/%.o: src/%.c $(HDRS)
 	@mkdir -p $(BUILD)
@@ -51,14 +52,19 @@ $(BUILD)/test_tcp: tests/test_tcp.c $(EX_OBJ) $(BUILD)/libe9p_tcp.a $(BUILD)/lib
 $(BUILD)/test_tcp_faults: tests/test_tcp_faults.c $(EX_OBJ) $(BUILD)/e9p_tcp_hooked.o $(BUILD)/libe9p.a src/posix/e9p_tcp_hooks.h
 	$(CC) $(CFLAGS) $(WARN) -Wno-missing-prototypes $(INC) -Iexamples -Isrc/posix $< $(EX_OBJ) $(BUILD)/e9p_tcp_hooked.o $(BUILD)/libe9p.a -o $@
 
+$(BUILD)/errno_probe: tests/errno_probe.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(WARN) $< -o $@
+
 $(BUILD)/test_%: tests/test_%.c $(BUILD)/libe9p.a
 	$(CC) $(CFLAGS) $(WARN) -Wno-missing-prototypes $(INC) $< $(BUILD)/libe9p.a -o $@
 
-test: $(BUILD)/test_codec $(BUILD)/test_core $(BUILD)/test_tcp $(BUILD)/test_tcp_faults
+test: $(BUILD)/test_codec $(BUILD)/test_core $(BUILD)/test_tcp $(BUILD)/test_tcp_faults $(BUILD)/errno_probe
 	$(BUILD)/test_codec
 	$(BUILD)/test_core
 	$(BUILD)/test_tcp
 	$(BUILD)/test_tcp_faults
+	tests/test_errno_oracle.sh $(BUILD)/errno_probe
 
 size:
 	@mkdir -p $(BUILD)
