@@ -1,0 +1,17 @@
+menu "Embedded 9P bench network"
+
+    config E9P_WIFI_SSID
+        string "Wi-Fi SSID (empty = do not start Wi-Fi or the server)"
+        default ""
+        help
+            Set it ONLY in the untracked embedded/esp32/sdkconfig.local, never
+            in sdkconfig.defaults or any committed file. The firmware never
+            prints it.
+
+    config E9P_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Same rule as the SSID. WPA2-PSK or stronger is required when set.
+
+endmenu

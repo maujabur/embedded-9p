@@ -1,0 +1,108 @@
+menu "Embedded 9P server"
+
+    config E9P_PORT
+        int "TCP port"
+        range 1 65535
+        default 5640
+        help
+            Plain 9P2000 over TCP, unauthenticated. Use only on a trusted,
+            isolated network (docs/esp32.md).
+
+    config E9P_MSIZE_MAX
+        int "Maximum message size (msize), bytes"
+        range 4096 8192
+        default 4096
+        help
+            rx and tx buffers are this big, statically allocated. The Linux
+            client needs at least 4096.
+
+    config E9P_MAX_FIDS
+        int "Maximum fids"
+        range 8 128
+        default 64
+        help
+            64 is the recommended profile, 32 the reduced one (16 bytes each).
+
+    config E9P_GRACE_MS
+        int "Grace period for the waiting connection (ms)"
+        range 0 60000
+        default 3000
+
+    config E9P_SETUP_TIMEOUT_MS
+        int "Absolute setup window, admission to first Tattach (ms, 0 = off)"
+        range 0 600000
+        default 10000
+        help
+            0 lets a silent peer hold the only slot indefinitely. Trusted
+            bench only.
+
+    config E9P_FRAME_TIMEOUT_MS
+        int "Partial frame timeout, first byte to last (ms, 0 = off)"
+        range 0 600000
+        default 5000
+
+    config E9P_SEND_TIMEOUT_MS
+        int "Reply cannot be queued into the send buffer (ms, 0 = off)"
+        range 0 600000
+        default 10000
+        help
+            Bounds only a reply that cannot be queued. A queued reply that
+            the peer never acknowledges is bounded by lwIP retransmission
+            (LWIP_TCP_MAXRTX), not by this value.
+
+    config E9P_KEEPALIVE_IDLE_S
+        int "TCP keepalive idle (s, 0 = off)"
+        range 0 7200
+        default 30
+
+    config E9P_KEEPALIVE_INTVL_S
+        int "TCP keepalive interval (s)"
+        range 1 600
+        default 5
+
+    config E9P_KEEPALIVE_CNT
+        int "TCP keepalive probes"
+        range 1 20
+        default 3
+
+    config E9P_ALLOW_DEGRADED_SOCKOPTS
+        bool "Serve connections even if a required socket option fails"
+        default n
+        help
+            Off: a connection whose keepalive options cannot be set is
+            refused. On: it is served and counted as degraded.
+
+    config E9P_LOG_REQUESTS
+        bool "Log every request and reply type"
+        default n
+
+    config E9P_TASK_STACK
+        int "Server task stack, bytes"
+        range 3072 16384
+        default 6144
+        help
+            Initial value pending the stack high-water measurement (mission
+            item B02). Static, not taken from the heap.
+
+    config E9P_TASK_PRIORITY
+        int "Server task priority"
+        range 1 20
+        default 5
+
+    config E9P_IDLE_POLL_MS
+        int "Loop period with no timer armed (ms)"
+        range 20 1000
+        default 250
+        help
+            Upper bound on how long the server task sleeps in select().
+            Also the sampling period of the logical button.
+
+    config E9P_DIAG_PERIOD_S
+        int "Diagnostic log period (s, 0 = off)"
+        range 0 3600
+        default 60
+        help
+            Logs stack high-water, internal heap and engine counters, also at
+            each connection close. For the B02 measurement.
+
+endmenu

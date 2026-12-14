@@ -1,0 +1,15 @@
+# Embedded 9P, first integration. Build-only defaults (M003-A).
+CONFIG_IDF_TARGET="esp32s3"
+
+# Owner-reported 4 MB flash. NOT verified; confirm with the flash_id procedure in
+# docs/esp32.md before the first flash. Single factory app, no OTA.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# No PSRAM requirement: leave CONFIG_SPIRAM unset.
+
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Bound lwIP sockets: 1 listener + 1 active + 1 waiting + 1 being refused,
+# with margin. Default is 10.
+CONFIG_LWIP_MAX_SOCKETS=6
+CONFIG_LWIP_MAX_LISTENING_TCP=2

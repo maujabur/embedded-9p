@@ -1,0 +1,5 @@
+# Optional overlay for the B02 measurement build: per-task CPU run-time
+# statistics. Adds overhead; use it for the CPU A/B measurement only.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
