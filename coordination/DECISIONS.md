@@ -7,3 +7,7 @@ Approved by 00i: all agents may commit and push their scoped contributions. GitH
 ## D002 — Audit disposition (2026-12-14)
 
 005 proposes a directed correction round before embedded integration; detailed missions are not yet dispatched. B01 and B03 require correction; B02 is an embedded acceptance criterion rather than a prerequisite to writing the adapter. C10 is prioritized. Preserve synchronous architecture; defer pending operations to issue #4. Detailed technical decisions remain subject to mission review.
+
+## D003 — Conditional M001 acceptance and M002 dispatch (2026-12-14)
+
+005 accepts M001 conditionally based on independent audit a83f3b6495e6ddb98bd0ea4136066537034a40e0. Approve typed storage, explicit CMD flag, unified truncate and strict UTF-8. Provider truncate errors must preserve content and length; core cannot restore provider bytes. Open+truncate remains non-atomic across sessions. Absent open callback is implicit logical acquisition; clunk must support that case. Require attempt-count and callback lifecycle regression tests before interface freeze. Assign localized follow-up to sole active implementation agent Primo 002 in M002. Linux mount tests require separate authorization; B02 remains embedded acceptance criterion.
