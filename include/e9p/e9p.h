@@ -151,12 +151,13 @@ typedef struct e9p_node {
  * open:  called before a fid becomes open; return 0 to allow or -E9P_E_x.
  *        `mode` is the Topen mode with OTRUNC and ORCLOSE cleared: truncation
  *        is performed by the core through `truncate` AFTER open succeeds, so
- *        a failed open has no side effect. If the truncation then fails, the
- *        core calls `clunk` for the node (open is undone) and replies Rerror;
- *        content may be partially truncated only if `truncate` itself failed
- *        midway. Open plus truncate is therefore not atomic.
- * clunk: called exactly once for every fid whose open succeeded, when that
- *        fid is clunked, removed or discarded by a session reset. Never fails.
+ *        a vetoed open has no side effect. A NULL `open` means "acquisition
+ *        always succeeds": the fid becomes open without a call, and `clunk`
+ *        (if present) is still called for it exactly once.
+ * clunk: called exactly once for every fid whose open succeeded (with or
+ *        without an `open` callback), when that fid is clunked, removed or
+ *        discarded by a session reset, and once when the core rolls back an
+ *        open because `truncate` failed. Never fails.
  *
  * truncate: optional. THE single truncation hook for finite content, called
  *        for both a Twstat whose only live fields are length (and optionally
@@ -166,6 +167,16 @@ typedef struct e9p_node {
  *        Return 0 or -E9P_E_x. Not called for E9P_NF_CMD nodes (no-op there).
  *        NULL on a finite-content node: truncation is refused with
  *        "Operation not permitted".
+ *        PROVIDER OBLIGATION: a call that returns an error MUST leave both the
+ *        content and the length unchanged. The core cannot restore bytes; it
+ *        only undoes the logical open (clunk) and reports the error. A
+ *        provider that cannot guarantee this must validate before it mutates.
+ *        The core makes exactly one attempt per request, never retries, and
+ *        does not call `truncate` again on the error path.
+ *        Open plus truncate is NOT atomic with respect to other sessions: a
+ *        concurrent session can observe the node opened but not yet truncated.
+ *        The core is synchronous; this matters only if sessions on different
+ *        threads share provider state.
  * length: optional, appended after truncate. Returns the length to report in
  *        Tstat and in directory entries for a FILE node (never called for
  *        directories, which report 0). NULL: every file reports 0, the

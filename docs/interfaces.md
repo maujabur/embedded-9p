@@ -119,21 +119,27 @@ typedef struct e9p_provider {
   or beyond the end of content. Returning more than `count` is reported as
   an i/o error.
 - `clunk` is called exactly once for each successful open, including when a
-  session reset discards the fid.
+  session reset discards the fid and when the core rolls back an open because
+  `truncate` failed. A missing `open` callback means acquisition always
+  succeeds: the fid opens without a call and `clunk` is still called for it,
+  exactly once.
 - `truncate` (optional) is the single truncation hook for finite content. It
   runs for a length-only `Twstat` (how Linux sends `open(O_TRUNC)` and
   `truncate(2)`) and for `Topen` with OTRUNC (length 0). The core has checked
   that the node is a file with the other-write bit. NULL on finite content:
   truncation is refused (`Operation not permitted`), never silently accepted.
-  Nodes flagged `E9P_NF_CMD` (see below) never reach it.
+  Nodes flagged `E9P_NF_CMD` (see below) never reach it. **Provider
+  obligation:** when `truncate` returns an error it must have left content
+  and length unchanged (validate first, then mutate). The core cannot roll
+  bytes back. It makes exactly one attempt and does not retry.
 - `open` receives the Topen mode with OTRUNC and ORCLOSE cleared. For
   Topen|OTRUNC the order is: permission/kind checks, `open`, then `truncate(0)`.
-  If `truncate` fails the core calls `clunk` (undoing the open) and returns
-  the error, leaving the fid unopened. Open plus truncate is not atomic: a
-  `truncate` that fails midway may have changed content, and a concurrent
-  user of the same node can observe the opened-but-not-yet-truncated state
-  (the core is synchronous; this matters only if providers share state
-  between sessions on different threads).
+  If `truncate` fails the core calls `clunk` (undoing the open, even when
+  `open` is NULL) and returns the error, leaving the fid unopened. Open plus
+  truncate is **not atomic across concurrent sessions**: another session can
+  observe the opened-but-not-yet-truncated state, and the truncation is
+  visible before the Ropen reply (the core is synchronous; this matters only
+  if providers share state between sessions on different threads).
 - `e9p_node.flags` (appended; 0 = finite content). `E9P_NF_CMD` marks a
   command/state resource with no stored content (`led`, `sink`): truncation to
   length 0 is an explicit successful no-op without calling `truncate`; other

@@ -71,8 +71,11 @@ Rules for consistency between the four operations on one node:
 3. **stat and truncate.** After a successful `truncate(L)`, finite content has
    `length == L`; growing zero-fills. State and command nodes are flagged
    `E9P_NF_CMD`: the core makes `truncate(0)` a no-op there (the length stays
-   the fixed width) and refuses other lengths. A refused truncate changes
-   nothing.
+   the fixed width) and refuses other lengths. A truncate that returns an error
+   must change neither content nor length: this is a PROVIDER obligation (the
+   core vetoes before calling and undoes the logical open afterwards, but it
+   cannot restore bytes). Topen|OTRUNC is open then truncate and is not atomic
+   across concurrent sessions.
 3a. **empty writes.** A write of 0 bytes is delivered to the provider, but for
    finite content it must change neither content nor length, whatever the
    offset (`scratch` previously zero-filled up to the offset: audit C06,

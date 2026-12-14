@@ -4,6 +4,8 @@
  * deterministic random-session fuzzer that checks invariants after every
  * request. Build/run: `make test SAN=1`. */
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,7 +81,8 @@ typedef struct {
     int overrun;     /* make read return count+1 */
     int reads, writes;
     uint32_t last_app_id;
-    int truncs;
+    int truncs;      /* successful truncates */
+    int trunc_attempts; /* every call, counted BEFORE any veto */
     int seq, open_seq, trunc_seq, clunk_seq; /* call-order evidence */
     uint8_t last_open_mode;
     uint64_t trunc_len;
@@ -157,6 +160,7 @@ static int32_t p_trunc(void *c, const e9p_node *n, uint64_t len)
 {
     pctx *p = c;
     (void)n;
+    p->trunc_attempts++;
     if (p->trunc_rc < 0)
         return p->trunc_rc;
     p->truncs++;
@@ -347,12 +351,28 @@ static void test_init(void)
     CHECK_ST(e9p_session_init(&sess, NULL, 8, &cfg, &prov, NULL), E9P_ERR_ARG);
     CHECK_ST(INIT(NULL, &prov), E9P_ERR_ARG);
     CHECK_ST(INIT(&cfg, NULL), E9P_ERR_ARG);
-    if (sizeof(e9p_session) > 1) { /* alignment check, only if types need it */
-        CHECK_ST(e9p_session_init((e9p_session *)(void *)(raw.b + 1), fids, 8,
-                                  &cfg, &prov, NULL), E9P_ERR_ALIGN);
-        CHECK_ST(e9p_session_init(&sess, (e9p_fid *)(void *)(raw.b + 1), 8,
-                                  &cfg, &prov, NULL), E9P_ERR_ALIGN);
+    /* E9P_ERR_ALIGN diagnoses misuse that C99 does not allow us to express
+     * without an out-of-contract pointer conversion: a pointer to a byte
+     * buffer is converted to a type that needs stricter alignment. The
+     * conversion is itself undefined behaviour in the abstract machine, so
+     * this one probe is confined here and can be disabled with
+     * -DE9P_TEST_NO_MISALIGN_PROBE on an ABI where it traps. It only runs when
+     * a portable probe (a struct with a leading char) shows that the type
+     * really requires more than byte alignment; sizeof proves nothing. */
+#ifndef E9P_TEST_NO_MISALIGN_PROBE
+    {
+        typedef struct { char c; e9p_session v; } probe_s;
+        typedef struct { char c; e9p_fid v; } probe_f;
+        if (offsetof(probe_s, v) > 1 && offsetof(probe_f, v) > 1) {
+            /* raw.b is aligned for uint64_t; +1 is misaligned for both */
+            CHECK(((uintptr_t)(raw.b + 1) % offsetof(probe_s, v)) != 0);
+            CHECK_ST(e9p_session_init((e9p_session *)(void *)(raw.b + 1), fids, 8,
+                                      &cfg, &prov, NULL), E9P_ERR_ALIGN);
+            CHECK_ST(e9p_session_init(&sess, (e9p_fid *)(void *)(raw.b + 1), 8,
+                                      &cfg, &prov, NULL), E9P_ERR_ALIGN);
+        }
     }
+#endif
     CHECK_ST(e9p_session_init(&sess, fids, 7, &cfg, &prov, NULL),
              E9P_ERR_NOSPACE);
     CHECK_ST(e9p_session_init(&sess, fids, 9, &cfg, &prov, NULL), E9P_OK);
@@ -361,8 +381,30 @@ static void test_init(void)
     memset(fids, 0xA5, sizeof fids);
     CHECK_ST(INIT(&cfg, &prov), E9P_OK);
     CHECK(fids[0].flags == 0 && fids[7].fid == 0 && fids[8].flags == 0xA5);
-    /* a failed init leaves the live session untouched */
+    /* a failed init leaves a LIVE session and its table untouched, for each
+     * kind of failure (argument, capacity, tree), byte for byte */
     sess.nfids = 3;
+    fids[2].fid = 77; fids[2].flags = 1;
+    {
+        e9p_session snap_s = sess;
+        e9p_fid snap_f[9];
+        e9p_provider bt = prov;
+        e9p_node bad_nodes[2] = {{"", 0555, 0, 0, 0}, {"a", 0444, 0, 0, 0}};
+        memcpy(snap_f, fids, sizeof snap_f);
+        cfg.max_fids = 0;
+        CHECK_ST(INIT(&cfg, &prov), E9P_ERR_ARG);
+        CHECK(memcmp(&sess, &snap_s, sizeof sess) == 0 &&
+              memcmp(fids, snap_f, sizeof snap_f) == 0);
+        cfg.max_fids = 8;
+        CHECK_ST(e9p_session_init(&sess, fids, 7, &cfg, &prov, NULL),
+                 E9P_ERR_NOSPACE);
+        CHECK(memcmp(&sess, &snap_s, sizeof sess) == 0 &&
+              memcmp(fids, snap_f, sizeof snap_f) == 0);
+        bt.nodes = bad_nodes; bt.n_nodes = 2; /* root is not a directory */
+        CHECK_ST(INIT(&cfg, &bt), E9P_ERR_TREE);
+        CHECK(memcmp(&sess, &snap_s, sizeof sess) == 0 &&
+              memcmp(fids, snap_f, sizeof snap_f) == 0);
+    }
     cfg.max_fids = 0;
     CHECK_ST(INIT(&cfg, &prov), E9P_ERR_ARG);
     CHECK(sess.nfids == 3);
@@ -1200,18 +1242,24 @@ static void test_dir_cursor_commit(void)
     fresh();
     CHECK(do_walk(0, 1, "") == E9P_DONE);
     CHECK(do_open(1, E9P_OREAD) == E9P_DONE && is_type(E9P_ROPEN));
-    CHECK(do_read(1, 0, 4096) == E9P_DONE);
+    CHECK(do_read(1, 0, 4096) == E9P_DONE && is_type(E9P_RREAD));
+    if (!is_type(E9P_RREAD))
+        return; /* the union below is only meaningful for an Rread */
     parse_dir(R.u.rread.data, R.u.rread.count, names, &cnt, sizes);
+    CHECK(cnt >= 3); /* the checks below use the first three entries */
+    if (cnt < 3)
+        return;
     total = R.u.rread.count;
 
     /* read the first two entries, then a failed restart, then continue */
-    CHECK(do_read(1, 0, (uint32_t)(sizes[0] + sizes[1])) == E9P_DONE);
+    CHECK(do_read(1, 0, (uint32_t)(sizes[0] + sizes[1])) == E9P_DONE &&
+          is_type(E9P_RREAD));
     CHECK(R.u.rread.count == sizes[0] + sizes[1]);
     CHECK(do_read(1, 0, 10) == E9P_DONE && is_err("Message too long"));
     CHECK(do_read(1, (uint64_t)(sizes[0] + sizes[1]), 4096) == E9P_DONE &&
           is_type(E9P_RREAD));
     CHECK(R.u.rread.count == total - sizes[0] - sizes[1]);
-    {
+    if (is_type(E9P_RREAD)) {
         e9p_stat st;
         size_t used;
         CHECK_ST(e9p_stat_unpack(R.u.rread.data, R.u.rread.count, &st, &used),
@@ -1219,15 +1267,15 @@ static void test_dir_cursor_commit(void)
         CHECK(str_is(st.name, "gpio")); /* third child, not the first */
     }
     /* same after a failed read at the continuation offset itself */
-    CHECK(do_read(1, 0, (uint32_t)sizes[0]) == E9P_DONE);
+    CHECK(do_read(1, 0, (uint32_t)sizes[0]) == E9P_DONE && is_type(E9P_RREAD));
     CHECK(do_read(1, (uint64_t)sizes[0], 10) == E9P_DONE &&
           is_err("Message too long"));
     CHECK(do_read(1, (uint64_t)sizes[0], (uint32_t)sizes[1]) == E9P_DONE &&
-          R.u.rread.count == sizes[1]);
+          is_type(E9P_RREAD) && R.u.rread.count == sizes[1]);
     /* a bad offset also leaves the cursor alone */
     CHECK(do_read(1, 3, 4096) == E9P_DONE && is_err("bad offset in directory read"));
     CHECK(do_read(1, (uint64_t)(sizes[0] + sizes[1]), 4096) == E9P_DONE &&
-          R.u.rread.count == total - sizes[0] - sizes[1]);
+          is_type(E9P_RREAD) && R.u.rread.count == total - sizes[0] - sizes[1]);
 }
 
 /* C07: one truncation policy for Topen|OTRUNC and Twstat. */
@@ -1260,11 +1308,13 @@ static void test_truncate_policy(void)
     CHECK(do_open(1, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE &&
           is_err("No space left on device"));
     CHECK(pc.opens == 1 && pc.clunks == 1 && pc.truncs == 0);
+    CHECK(pc.trunc_attempts == 1); /* exactly one attempt, no retry */
     CHECK(pc.open_seq < pc.clunk_seq);
     CHECK(do_write(1, 0, "1") == E9P_DONE && is_err("bad use of fid"));
     pc.trunc_rc = 0;
     CHECK(do_open(1, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE && is_type(E9P_ROPEN));
     CHECK(pc.truncs == 1 && pc.opens == 2 && pc.clunks == 1);
+    CHECK(pc.trunc_attempts == 2);
     CHECK(do_simple(E9P_TCLUNK, 1) == E9P_DONE && pc.clunks == 2);
 
     /* failed open: no truncation side effect */
@@ -1274,6 +1324,7 @@ static void test_truncate_policy(void)
     CHECK(do_open(1, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE &&
           is_err("Device or resource busy"));
     CHECK(pc.truncs == 0 && pc.clunks == 0);
+    CHECK(pc.trunc_attempts == 0); /* open veto: truncate never attempted */
     pc.open_rc = 0;
 
     /* permission and kind checks happen before any callback */
@@ -1282,6 +1333,7 @@ static void test_truncate_policy(void)
     CHECK(do_open(2, E9P_OREAD | E9P_OTRUNC) == E9P_DONE && is_err("permission denied"));
     CHECK(do_open(0, E9P_OREAD | E9P_OTRUNC) == E9P_DONE && is_err("Is a directory"));
     CHECK(pc.opens == 0 && pc.truncs == 0 && pc.clunks == 0);
+    CHECK(pc.trunc_attempts == 0);
 
     /* finite content without a hook: refused on BOTH paths, no side effects */
     prov.truncate = NULL;
@@ -1298,7 +1350,7 @@ static void test_truncate_policy(void)
     memset(&pc, 0, sizeof pc);
     CHECK(do_walk(0, 3, "cmd") == E9P_DONE);
     CHECK(do_open(3, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE && is_type(E9P_ROPEN));
-    CHECK(pc.opens == 1 && pc.truncs == 0);
+    CHECK(pc.opens == 1 && pc.truncs == 0 && pc.trunc_attempts == 0);
     tmsg(&m, E9P_TWSTAT);
     m.u.wstat.fid = 3;
     m.u.wstat.stat = blank;
@@ -1315,6 +1367,83 @@ static void test_truncate_policy(void)
     CHECK(do_walk(0, 4, "cmd") == E9P_DONE);
     CHECK(do_open(4, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE && is_type(E9P_ROPEN));
     prov.truncate = p_trunc;
+}
+
+/* C07 follow-up (M001-R): every combination of the optional open, clunk and
+ * truncate callbacks. A missing `open` is an implicit successful acquisition
+ * and `clunk` runs exactly once per acquisition, including the rollback. */
+static void test_truncate_callback_combos(void)
+{
+    e9p_provider saved = prov;
+    unsigned mask;
+    for (mask = 0; mask < 4; mask++) {
+        int has_open = (mask & 1) != 0, has_clunk = (mask & 2) != 0;
+        int fail;
+        for (fail = 0; fail < 2; fail++) {
+            int want_open = has_open ? 1 : 0;
+            int want_clunk = has_clunk ? 1 : 0;
+            prov = saved;
+            if (!has_open)
+                prov.open = NULL;
+            if (!has_clunk)
+                prov.clunk = NULL;
+            fresh();
+            CHECK(do_walk(0, 1, "gpio/led") == E9P_DONE && is_type(E9P_RWALK));
+            pc.trunc_rc = fail ? -E9P_E_NOSPC : 0;
+            CHECK(do_open(1, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE);
+            CHECK(pc.trunc_attempts == 1); /* one attempt either way */
+            CHECK(pc.opens == want_open);
+            if (fail) {
+                CHECK(is_err("No space left on device"));
+                CHECK(pc.truncs == 0);
+                CHECK(pc.clunks == want_clunk); /* rollback clunk, once */
+                CHECK(do_write(1, 0, "1") == E9P_DONE && is_err("bad use of fid"));
+                CHECK(pc.writes == 0);
+                /* the fid is unopened: clunking it must not call clunk again */
+                CHECK(do_simple(E9P_TCLUNK, 1) == E9P_DONE && is_type(E9P_RCLUNK));
+                CHECK(pc.clunks == want_clunk);
+            } else {
+                CHECK(is_type(E9P_ROPEN));
+                CHECK(pc.truncs == 1 && pc.clunks == 0);
+                CHECK(do_write(1, 0, "1") == E9P_DONE && is_type(E9P_RWRITE));
+                CHECK(do_simple(E9P_TCLUNK, 1) == E9P_DONE && is_type(E9P_RCLUNK));
+                CHECK(pc.clunks == want_clunk);
+            }
+            e9p_session_reset(S); /* nothing left to release */
+            CHECK(pc.clunks == want_clunk && pc.opens == want_open);
+            CHECK(e9p_session_fids_in_use(S) == 0);
+        }
+    }
+    /* open vetoed (needs the callback): truncate is never attempted */
+    prov = saved;
+    fresh();
+    CHECK(do_walk(0, 1, "gpio/led") == E9P_DONE);
+    pc.open_rc = -E9P_E_BUSY;
+    CHECK(do_open(1, E9P_OWRITE | E9P_OTRUNC) == E9P_DONE &&
+          is_err("Device or resource busy"));
+    CHECK(pc.trunc_attempts == 0 && pc.clunks == 0 && pc.opens == 0);
+
+    /* Twstat path: one attempt; a failure changes no open state */
+    fresh();
+    CHECK(do_walk(0, 1, "gpio/led") == E9P_DONE);
+    CHECK(do_open(1, E9P_OWRITE) == E9P_DONE && is_type(E9P_ROPEN));
+    {
+        e9p_msg m;
+        tmsg(&m, E9P_TWSTAT);
+        m.u.wstat.fid = 1;
+        memset(&m.u.wstat.stat, 0, sizeof m.u.wstat.stat);
+        m.u.wstat.stat.type = 0xFFFF; m.u.wstat.stat.dev = 0xFFFFFFFFu;
+        m.u.wstat.stat.qid.type = 0xFF; m.u.wstat.stat.qid.version = 0xFFFFFFFFu;
+        m.u.wstat.stat.qid.path = ~(uint64_t)0; m.u.wstat.stat.mode = 0xFFFFFFFFu;
+        m.u.wstat.stat.atime = m.u.wstat.stat.mtime = 0xFFFFFFFFu;
+        m.u.wstat.stat.length = 0;
+        pc.trunc_rc = -E9P_E_NOSPC;
+        rpc(&m);
+        CHECK(is_err("No space left on device") && pc.trunc_attempts == 1);
+        CHECK(pc.clunks == 0); /* wstat never undoes an existing open */
+        CHECK(do_write(1, 0, "1") == E9P_DONE && is_type(E9P_RWRITE));
+    }
+    prov = saved;
 }
 
 /* C09 */
@@ -1379,7 +1508,10 @@ static void test_utf8_wire(void)
         if (v[i].ok) {
             /* well-formed: reaches the walk (ascii hits; others "not found"
              * is Rerror, never "protocol botch") */
-            CHECK(!is_err("protocol botch"));
+            CHECK(last_res == E9P_DONE && R.tag == 7);
+            CHECK(is_type(E9P_RWALK) || is_err("file not found"));
+            if (v[i].n == 7) /* "version" exists */
+                CHECK(is_type(E9P_RWALK));
         } else {
             if (!is_err("protocol botch"))
                 fprintf(stderr, "  utf8 case not rejected: %s\n", v[i].what);
@@ -1411,8 +1543,11 @@ static void test_utf8_wire(void)
         m.u.write.count = sizeof bin;
         m.u.write.data = bin;
         rpc(&m);
-        CHECK(is_type(E9P_RWRITE) || is_err("Invalid argument")); /* provider's call */
-        CHECK(!is_err("protocol botch"));
+        /* Binary payload reaches the provider untouched: the test provider
+         * rejects a first byte other than '0'/'1' with EINVAL, and the LED
+         * is unchanged. Rwrite here would mean the bytes were not delivered. */
+        CHECK(is_err("Invalid argument") && R.tag == m.tag);
+        CHECK(pc.writes == 1 && pc.led == 0);
     }
 }
 
@@ -1473,6 +1608,7 @@ int main(void)
     test_length();
     test_dir_cursor_commit();
     test_truncate_policy();
+    test_truncate_callback_combos();
     test_err_text_extremes();
     test_utf8_validator();
     test_utf8_wire();

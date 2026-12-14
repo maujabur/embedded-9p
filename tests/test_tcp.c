@@ -700,8 +700,84 @@ static void test_truncate_wstat(void)
     e9p_tcp_destroy(e.srv);
 }
 
-/* C06: an empty write must not change the content or length of scratch. */
+/* Length-only Twstat (every other field "don't touch"), built by hand. */
+static size_t mk_wstat_length(uint8_t *b, uint16_t tag, uint32_t fid,
+                              uint64_t len)
+{
+    uint8_t st[64];
+    size_t k = 0, z = 0;
+    put(st, &k, 0, 2); /* patched below */
+    put(st, &k, 0xffff, 2);
+    put(st, &k, 0xffffffffu, 4);
+    st[k++] = 0xff;
+    put(st, &k, 0xffffffffu, 4);
+    put(st, &k, 0xffffffffffffffffull, 8);
+    put(st, &k, 0xffffffffu, 4); /* mode  */
+    put(st, &k, 0xffffffffu, 4); /* atime */
+    put(st, &k, 0xffffffffu, 4); /* mtime */
+    put(st, &k, len, 8);
+    put(st, &k, 0, 8); /* four empty strings */
+    st[0] = (uint8_t)(k - 2);
+    st[1] = 0;
+    put(b, &z, 0, 4);
+    b[z++] = 126;
+    put(b, &z, tag, 2);
+    put(b, &z, fid, 4);
+    put(b, &z, k, 2);
+    memcpy(b + z, st, k);
+    z += k;
+    z = 0;
+    put(b, &z, 4 + 1 + 2 + 4 + 2 + k, 4);
+    return 4 + 1 + 2 + 4 + 2 + k;
+}
+
+/* Read scratch back through the wire and compare with `want`. */
+static int scratch_is(env *e, int fd, uint32_t fid, const char *want)
+{
+    size_t n = mk(tx, 116, 90, "wqw", fid, (uint64_t)0, 100u);
+    uint32_t cnt;
+    if (rpc(e, fd, n) != 117)
+        return 0;
+    cnt = rd32(rx + 7);
+    if (cnt != strlen(want) || memcmp(rx + 11, want, cnt))
+        return 0;
+    n = mk(tx, 124, 91, "w", fid);
+    return rpc(e, fd, n) == 125 && rd32(rx + 42) == strlen(want) &&
+           rd32(rx + 46) == 0;
+}
+
+/* C06: an empty write must not change the content or length of scratch,
+ * whatever the offset; the reply is a well-formed Rwrite with count 0. */
 static void test_empty_write(void)
+{
+    env e;
+    int fd, i;
+    size_t n;
+    static const uint64_t offs[] = {100, 3, 16384, 0xffffffffull,
+                                    0xffffffffffffffffull};
+    env_open(&e, NULL);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    n = mk(tx, 110, 2, "wwhs", 1u, 10u, 1, "scratch");
+    CHECK(rpc(&e, fd, n) == 111);
+    n = mk(tx, 112, 3, "wb", 10u, 2);
+    CHECK(rpc(&e, fd, n) == 113);
+    n = mk(tx, 118, 4, "wqD", 10u, (uint64_t)0, "abc", 3u);
+    CHECK(rpc(&e, fd, n) == 119);
+    CHECK(e.sy.scratch_len == 3 && scratch_is(&e, fd, 10, "abc"));
+    for (i = 0; i < (int)(sizeof offs / sizeof offs[0]); i++) {
+        n = mk(tx, 118, 5, "wqD", 10u, offs[i], "", 0u);
+        CHECK(rpc(&e, fd, n) == 119);
+        CHECK(rx[4] == 119 && rd32(rx) == 11 && rd32(rx + 7) == 0);
+        CHECK(e.sy.scratch_len == 3 && scratch_is(&e, fd, 10, "abc"));
+    }
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Provider obligation (M001-R, C07): a refused truncate leaves content and
+ * length unchanged, over the wire, and the session stays usable. */
+static void test_truncate_failure_preserves(void)
 {
     env e;
     int fd;
@@ -715,10 +791,17 @@ static void test_empty_write(void)
     CHECK(rpc(&e, fd, n) == 113);
     n = mk(tx, 118, 4, "wqD", 10u, (uint64_t)0, "abc", 3u);
     CHECK(rpc(&e, fd, n) == 119);
-    CHECK(e.sy.scratch_len == 3);
-    n = mk(tx, 118, 5, "wqD", 10u, (uint64_t)100, "", 0u);
-    CHECK(rpc(&e, fd, n) == 119);
-    CHECK(e.sy.scratch_len == 3);
+    /* beyond capacity: refused by the provider before it mutates anything */
+    n = mk_wstat_length(tx, 5, 10u, (uint64_t)SYNTH_SCRATCH_MAX + 1);
+    CHECK(rpc(&e, fd, n) == 107 && err_text_is("No space left on device"));
+    CHECK(e.sy.scratch_len == 3 && scratch_is(&e, fd, 10, "abc"));
+    n = mk_wstat_length(tx, 6, 10u, 0x8000000000000000ull);
+    CHECK(rpc(&e, fd, n) == 107 && err_text_is("No space left on device"));
+    CHECK(e.sy.scratch_len == 3 && scratch_is(&e, fd, 10, "abc"));
+    /* a valid shrink still works afterwards */
+    n = mk_wstat_length(tx, 7, 10u, 1);
+    CHECK(rpc(&e, fd, n) == 127 && e.sy.scratch_len == 1);
+    CHECK(scratch_is(&e, fd, 10, "a"));
     close(fd);
     e9p_tcp_destroy(e.srv);
 }
@@ -754,6 +837,7 @@ int main(void)
     test_concurrent_clients();
     test_truncate_wstat();
     test_empty_write();
+    test_truncate_failure_preserves();
     test_shutdown_releases_fids();
     printf("test_tcp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
