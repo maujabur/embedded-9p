@@ -15,3 +15,7 @@ Approved by 00i: all agents may commit and push their scoped contributions. GitH
 ## D004 — Return M002; keep Linux validation blocked (2026-12-14)
 
 005 reviewed independent audit 589a29c0f1a68ef833f4ce154ef9f58811540219. M002 is NOT accepted: R1 resource ownership and cleanup, R2 errno-oracle false positives, R3 stale clock at connection promotion and R4 late send must be corrected with deterministic regressions. Dispatch sole implementing agent Primo 002 through M002-C. CI success does not override adversarial evidence. No mount/modprobe/umount or root probe execution is released; 00i's prior approval is conditional on later explicit technical acceptance and release. Maintain ESP-IDF hold until transport review and Linux validation. Scope any security-adjacent testing to this authorized project's local reliability and safety requirements.
+
+## D005 — M002-C-R disposition, narrow closure mission (2026-12-14)
+
+005 accepts the independent review at b926d12af424bb803df2632790adfe8765c9e99c: R3 resolved, but M002 still not accepted. Require R4 simultaneous setup/send deadlines, R1 owned mount lifecycle including recovery F and cleanup failure, and R2 correct classification of observed errno/probe failures before any Linux privileged run. Dispatch M002-D narrowly to Primo 002. Deferred nonblocking issues remain deferred with rationale; no architecture reset. Previously conditional 00i authority is NOT an execution release; exact scope confirmation and explicit 005 release are required after independent closure review. ESP-IDF remains on hold.
