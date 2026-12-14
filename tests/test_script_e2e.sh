@@ -32,7 +32,7 @@ free_port() { local p; for _ in $(seq 50); do p=$((20000 + RANDOM % 20000)); ss 
 reset_world() {
   kill_holders; rm -rf "${T:?}/mnt" "${T:?}/mnt2" "${T:?}/out"; mkdir -p "$T/mnt"
   printf 'embedded-9p synth 0\n' > "$T/mnt/version"; : > "$T/mnt/scratch"
-  echo 100 > "$STUB_NEXT_ID"; : > "$MOUNTINFO"; : > "$STUB_LOG"
+  chmod 644 "$MOUNTINFO" 2>/dev/null; echo 100 > "$STUB_NEXT_ID"; : > "$MOUNTINFO"; : > "$STUB_LOG"
   unset STUB_MOUNT_FAIL STUB_MOUNT_TWICE STUB_UMOUNT_FAIL STUB_UMOUNT_ALWAYS_FAIL STUB_DESCENDANT STUB_REFUSE_MNT STUB_REFUSE_PORT STUB_HOLD_PORT
   PORT=$(free_port); export PORT
 }
@@ -102,7 +102,8 @@ for ph in functional recovery length m002; do
   want "abort $ph: busy mount point" "$RC" 1
   want "abort $ph: no stub call" "$(wc -l < "$STUB_LOG")" 0
   want "abort $ph: foreign mount untouched" "$(wc -l < "$MOUNTINFO")" 1
-  reset_world; rm -f "$MOUNTINFO"
+  # the fake table must stay a regular file (the library refuses anything else); unreadable = mode 000
+  reset_world; chmod 000 "$MOUNTINFO"
   run "$SMOKE" -p $ph
   want "abort $ph: unreadable mountinfo" "$RC" 1
   has "abort $ph: says why" "cannot read" "$OUTTXT"

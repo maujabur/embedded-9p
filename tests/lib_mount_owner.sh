@@ -14,20 +14,29 @@
 # replace them. They are honoured ONLY when E9P_TEST_STUBS=1, and then ONLY if
 # the run is demonstrably inert (M002-E): SUDO must be this repository's
 # tests/stub_sudo.sh (same file, not a name that merely looks like it), and
-# MOUNTINFO must be a fake table outside /proc and /sys. Setting
+# MOUNTINFO must be an existing regular file, owned by the caller, whose
+# RESOLVED path (symlinks and repeated slashes removed) lies inside the test
+# temporary directory (TMPDIR, default /tmp); the resolved paths are the ones used. Setting
 # E9P_TEST_STUBS=1 alone, or with a real sudo or the real mountinfo, aborts.
 # Without E9P_TEST_STUBS=1 any other value aborts the script and the real
 # "sudo" and /proc/self/mountinfo are used. A stub run announces itself.
 E9P_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 if [ "${E9P_TEST_STUBS:-0}" = 1 ]; then
   _stub_why=""
-  if [ -z "${SUDO:-}" ] || [ ! -x "${SUDO:-}" ] || ! [ "$SUDO" -ef "$E9P_LIB_DIR/stub_sudo.sh" ]; then
+  _stub_tmp=$(realpath -e -- "${TMPDIR:-/tmp}" 2>/dev/null) || _stub_tmp=""
+  if [ -z "${SUDO:-}" ] || ! _stub_sudo=$(realpath -e -- "$SUDO" 2>/dev/null) ||
+     [ ! -x "$_stub_sudo" ] || ! [ "$_stub_sudo" -ef "$E9P_LIB_DIR/stub_sudo.sh" ]; then
     _stub_why="SUDO must be tests/stub_sudo.sh (got '${SUDO:-}')"
   elif [ -z "${MOUNTINFO:-}" ]; then
     _stub_why="MOUNTINFO must name a fake mount table"
-  elif [ "$MOUNTINFO" -ef /proc/self/mountinfo ] || [[ $MOUNTINFO == /proc/* ]] || [[ $MOUNTINFO == /sys/* ]] ||
-       [ ! -d "$(dirname "$MOUNTINFO")" ]; then
-    _stub_why="MOUNTINFO '$MOUNTINFO' is not a fake table outside /proc and /sys"
+  elif [ -z "$_stub_tmp" ] || ! _stub_mi=$(realpath -e -- "$MOUNTINFO" 2>/dev/null); then
+    _stub_why="MOUNTINFO '$MOUNTINFO' does not exist: the fake table must be created by the test first"
+  elif [ ! -f "$_stub_mi" ] || [ -L "$_stub_mi" ] || [ "$_stub_mi" -ef /proc/self/mountinfo ]; then
+    _stub_why="MOUNTINFO '$MOUNTINFO' (resolved: $_stub_mi) is not a regular file"
+  elif [[ $_stub_mi != "$_stub_tmp"/* ]] || [[ $_stub_mi == /proc/* || $_stub_mi == /sys/* || $_stub_mi == /dev/* ]]; then
+    _stub_why="MOUNTINFO '$MOUNTINFO' (resolved: $_stub_mi) is not inside the test temporary directory $_stub_tmp"
+  elif [ "$(stat -c %u -- "$_stub_mi" 2>/dev/null)" != "$(id -u)" ]; then
+    _stub_why="MOUNTINFO '$_stub_mi' is not owned by the user running the test"
   elif { [ -n "${PROBE_PREFIX:-}" ] && [ "$PROBE_PREFIX" != "$SUDO" ]; } || [ -n "${PROBE_GUARD:-}" ]; then
     _stub_why="PROBE_PREFIX/PROBE_GUARD from the environment are not allowed in a simulation"
   fi
@@ -35,7 +44,10 @@ if [ "${E9P_TEST_STUBS:-0}" = 1 ]; then
     echo "ABORT: E9P_TEST_STUBS=1 requires an inert simulation: $_stub_why. Nothing was run." >&2
     exit 2
   fi
-  unset _stub_why
+  # use ONLY the validated, resolved paths from here on
+  SUDO=$_stub_sudo
+  MOUNTINFO=$_stub_mi
+  unset _stub_why _stub_tmp _stub_sudo _stub_mi
   # shellcheck disable=SC2034  # read by the scripts that source this file
   STUB_MODE=1
 else

@@ -314,12 +314,41 @@ out=$(
   echo "$l1/$t1 $l2/$t2 $alive")
 want "reap_tracked keeps what it could not reap and succeeds on retry" "$out" "1/1 0/0 gone"
 
-# a command name with spaces and parentheses does not shift the start-time field
-cp /bin/sleep "$T/sp ) x"; "$T/sp ) x" 30 & SPX=$!
-child_register SPXREF "$SPX"
-expect=$(python3 -c "import sys; print(open('/proc/$SPX/stat').read().rsplit(') ',1)[1].split()[19])")
-want "start time is read after the last ')' of the comm field" "${SPXREF#*:}" "$expect"
-kill "$SPX"; { wait "$SPX"; } 2>/dev/null
+# A command name with spaces and parentheses must not shift the start-time
+# field. The helper sets its OWN comm (/proc/self/comm), signals readiness, runs
+# only shell builtins (no external program whose name coreutils could refuse)
+# and ends by itself after a bounded time, so cleanup never depends on a signal.
+comm_helper() { # COMM READYFILE FIFO : runs in a background bash
+  bash -c '
+    printf "%s" "$1" > /proc/self/comm 2>/dev/null
+    exec 3<>"$3"; : > "$2"
+    for _ in $(seq 40); do read -r -t 1 -u 3 _ || true; done' comm_helper "$@" &
+  COMM_PID=$!
+}
+mkfifo "$T/comm.fifo"
+for want_comm in 'sp ) x' 'a b) (c d)'; do
+  rm -f "$T/comm.ready"
+  comm_helper "$want_comm" "$T/comm.ready" "$T/comm.fifo"; CP2=$COMM_PID
+  for _ in $(seq 50); do [ -e "$T/comm.ready" ] && break; sleep 0.1; done
+  got_comm=$(cat "/proc/$CP2/comm" 2>/dev/null)
+  if [ -e "$T/comm.ready" ] && [ "$got_comm" = "$want_comm" ]; then
+    t_ok
+    child_register CREF "$CP2"; rrc=$?
+    want "'$want_comm': the helper is registered" "$rrc" 0
+    expect=$(python3 -c "import sys; print(open('/proc/$CP2/stat').read().rsplit(') ',1)[1].split()[19])")
+    want "'$want_comm': start time is read after the last ')' of the comm field" "${CREF#*:}" "$expect"
+    want "'$want_comm': the stat line really contains the odd name" "$(grep -c -F "($want_comm)" "/proc/$CP2/stat")" 1
+    child_alive "$CREF"; want "'$want_comm': alive by identity" "$?" 0
+    child_alive "$CP2:1"; want "'$want_comm': a wrong start time is another process" "$?" 1
+  else
+    t_bad "comm helper not ready or comm not set (ready=$([ -e "$T/comm.ready" ] && echo y || echo n) comm='$got_comm' want='$want_comm')"
+  fi
+  # bounded cleanup, also after a failure above
+  kill "$CP2" 2>/dev/null
+  for _ in $(seq 30); do kill -0 "$CP2" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$CP2" 2>/dev/null && { kill -KILL "$CP2" 2>/dev/null; t_bad "comm helper needed KILL"; }
+  { wait "$CP2"; } 2>/dev/null
+done
 
 # ---- R1-b. directory ownership is by dev/inode
 reset_world; OWNED_DIRS=(); OWNED_DIR_ID=()
@@ -449,7 +478,7 @@ cleanup_mounts; reset_world; OWNED_MNT=(); OWNED_ORDER=()
 
 # ---- R2-b. a simulation must be explicitly inert
 LIBP=$ROOT/tests/lib_mount_owner.sh
-lib_in() { env -i PATH="$PATH" HOME="${HOME:-/}" "$@" bash -c ". '$LIBP'; echo STUB_MODE=\$STUB_MODE" 2>&1; }
+lib_in() { env -i PATH="$PATH" HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" "$@" bash -c ". '$LIBP'; echo STUB_MODE=\$STUB_MODE" 2>&1; }
 STUB=$ROOT/tests/stub_sudo.sh
 out=$(lib_in E9P_TEST_STUBS=1); rc=$?
 want "E9P_TEST_STUBS=1 alone (real sudo, real mountinfo): refused" "$rc" 2
@@ -463,6 +492,32 @@ out=$(lib_in E9P_TEST_STUBS=1 SUDO="$T/stub_sudo.sh" MOUNTINFO="$T/mountinfo"); 
 out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO=/proc/self/mountinfo); want "stub sudo with the real mountinfo: refused" "$?" 2
 out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO=/proc/1/mountinfo); want "any /proc table: refused" "$?" 2
 out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/no-such-dir/mountinfo"); want "fake table in a missing directory: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/no-such-file"); want "fake table that does not exist: refused" "$?" 2
+for alt in //proc/1/mountinfo /proc//1/mountinfo /./proc/self/mountinfo /proc/../proc/self/mountinfo ///proc///self///mountinfo; do
+  out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$alt"); rc=$?
+  want "spelling of a /proc table '$alt': refused" "$rc" 2
+  [[ $out != *STUB_MODE=* ]] && t_ok || t_bad "'$alt' reached STUB_MODE"
+done
+ln -s /proc/self/mountinfo "$T/alias-proc"
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/alias-proc"); want "symlink in the temp dir to the real mountinfo: refused" "$?" 2
+ln -s /proc "$T/alias-procdir"
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/alias-procdir/1/mountinfo"); want "path through a symlinked /proc directory: refused" "$?" 2
+ln -s /etc/passwd "$T/alias-etc"
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/alias-etc"); want "symlink to a file outside the temp dir: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO=/etc/passwd); want "regular file outside the temp dir: refused" "$?" 2
+mkdir "$T/adir"
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/adir"); want "a directory is not a table: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO=/dev/null); want "/dev/null is not a table: refused" "$?" 2
+# accepted spellings use the RESOLVED path
+REAL_MI=$(realpath -e "$T/mountinfo")
+ln -s "$T/mountinfo" "$T/alias-ok"
+for alt in "$T//mountinfo" "$T/./mountinfo" "$T/alias-ok"; do
+  out=$(env -i PATH="$PATH" HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$alt" bash -c ". '$LIBP'; echo MI=\$MOUNTINFO STUB_MODE=\$STUB_MODE" 2>&1)
+  want "valid table spelled '${alt#"$T"}' is accepted and replaced by its resolved path" "$out" "MI=$REAL_MI STUB_MODE=1"
+done
+ln -s "$STUB" "$T/alias-sudo"
+out=$(env -i PATH="$PATH" HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" E9P_TEST_STUBS=1 SUDO="$T/alias-sudo" MOUNTINFO="$T/mountinfo" bash -c ". '$LIBP'; echo SUDO=\$SUDO" 2>&1)
+want "a symlink to the project stub is accepted and resolved" "$out" "SUDO=$(realpath -e "$STUB")"
 out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/mountinfo" PROBE_PREFIX=sudo); want "PROBE_PREFIX=sudo in a simulation: refused" "$?" 2
 out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/mountinfo" PROBE_GUARD=true); want "PROBE_GUARD from the environment in a simulation: refused" "$?" 2
 out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/mountinfo"); want "stub sudo + fake table: accepted (rc)" "$?" 0
