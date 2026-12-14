@@ -178,7 +178,25 @@ repeated Tversion. The only things that end it are a successful Tattach
   (`stats.renegotiations`). Further Tversions before the next Tattach do not
   restart it. The Linux client does not renegotiate on a live mount;
 - a slot freed by the deadline is available to a waiting connection at once
-  (admission runs in the same loop iteration);
+  (admission runs in the same loop iteration). The newcomer's window starts at
+  its actual promotion: the clock is read inside `conn_start`, after any
+  provider `clunk`, admission-hook eviction or log write that freed the slot,
+  never taken from a value sampled before them (M002-R finding R3). Queue
+  time is a separate budget (`grace_ms`) and is never charged to the setup
+  window;
+- admission priority, per waiter in queue order, with a fresh clock each time:
+  (1) a free slot promotes the waiter even if its grace period ran out in the
+  same instant; (2) otherwise the admission hook decides (REJECT, EVICT, HOLD);
+  (3) otherwise an expired grace refuses it. Each loop iteration runs the
+  deadline sweep first, then admission, so a slot freed by a deadline in that
+  sweep reaches a waiter whose grace has also expired. A slot freed LATER in
+  the iteration (a peer's EOF) is seen by the next admission pass, and a
+  waiter whose grace expired before that pass is refused;
+- a malformed Tversion (it does not unpack, so the core answers Rerror
+  without resetting) does not count as a renegotiation and changes nothing; a
+  well-formed Tversion the core refuses (msize too small) does reset and does
+  count. The transport decides this by unpacking the frame, not by the raw type
+  byte;
 - `0` leaves a silent peer able to hold a slot indefinitely. Use only on a
   trusted, isolated bench.
 
@@ -248,6 +266,20 @@ Tolerance, stated exactly:
 - The deadline is not a hard real-time guarantee for hardware commands: a
   command accepted just before its deadline is still executed at full speed.
   Accepted is not confirmed physical execution.
+
+**Send deadline.** `send_timeout_ms` is judged with a fresh clock immediately
+before a `POLLOUT` write, so a `poll()` that slept past the deadline cannot be
+rescued by late progress, and progress is dated when bytes are actually sent
+(and a queued reply when it was queued, after the provider callback), so a slow
+callback does not use up the send budget. The boundary is `>=`: a reply still
+pending exactly `send_timeout_ms` after its last progress is cut.
+
+**Accept errors.** `accept()` failures other than `EAGAIN`/`EINTR` (`EMFILE`,
+`ENFILE`, `ENOBUFS`...) leave the pending connection in the queue, so the
+listener stays readable. The transport counts them (`stats.accept_errors`) and
+stops polling only the listener for 100 ms; established sessions, deadlines and
+timers continue. Disconnected waiters are probed and dropped on every
+iteration, also while the listener is busy.
 
 **Accept budget.** At most `E9P_TCP_ACCEPTS_PER_TURN` (4) `accept()` calls per
 `e9p_tcp_run_once()`, then established connections are served (up to 16

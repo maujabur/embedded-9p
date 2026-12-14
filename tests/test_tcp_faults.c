@@ -19,10 +19,12 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "e9p_tcp_hooks.h"
@@ -108,8 +110,74 @@ int e9p_hk_close(int fd)
     return close(fd);
 }
 
+/* ---- controllable clock and I/O ---------------------------------------- */
+
+static int g_fake;              /* 1: the transport sees g_clock, not the OS */
+static uint64_t g_clock;
+static uint64_t g_poll_advance; /* added to g_clock after every poll()       */
+static int g_accept_errno;      /* !=0: accept4 fails with it (not consumed) */
+static unsigned g_accept_calls;
+static unsigned g_recv_ok, g_recv_adv_on; /* advance after the Nth good recv */
+static uint64_t g_recv_adv;
+static int g_send_eagain;       /* next N send() calls fail with EAGAIN      */
+static uint64_t g_clunk_adv, g_read_adv; /* provider callbacks that take time */
+
+uint64_t e9p_hk_now_ms(void)
+{
+    struct timespec ts;
+    if (g_fake)
+        return g_clock;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+int e9p_hk_poll(struct pollfd *fds, nfds_t n, int timeout_ms)
+{
+    int rc = poll(fds, n, g_fake ? 0 : timeout_ms);
+    if (g_fake)
+        g_clock += g_poll_advance;
+    return rc;
+}
+
+int e9p_hk_accept4(int fd, struct sockaddr *a, socklen_t *l, int flags)
+{
+    g_accept_calls++;
+    if (g_accept_errno) {
+        errno = g_accept_errno;
+        return -1;
+    }
+    return accept4(fd, a, l, flags);
+}
+
+ssize_t e9p_hk_recv(int fd, void *buf, size_t n, int flags)
+{
+    ssize_t k = recv(fd, buf, n, flags);
+    if (k > 0 && !(flags & MSG_PEEK) && g_recv_adv_on && ++g_recv_ok == g_recv_adv_on)
+        g_clock += g_recv_adv;
+    return k;
+}
+
+ssize_t e9p_hk_send(int fd, const void *buf, size_t n, int flags)
+{
+    if (g_send_eagain > 0) {
+        g_send_eagain--;
+        errno = EAGAIN;
+        return -1;
+    }
+    return send(fd, buf, n, flags);
+}
+
 static void reset_hooks(void)
 {
+    g_fake = 0;
+    g_clock = 0;
+    g_poll_advance = 0;
+    g_accept_errno = 0;
+    g_accept_calls = 0;
+    g_recv_ok = g_recv_adv_on = 0;
+    g_recv_adv = 0;
+    g_send_eagain = 0;
+    g_clunk_adv = g_read_adv = 0;
     g_allocs = 0;
     g_fail_at = 0;
     g_live = 0;
@@ -134,20 +202,34 @@ static int saved_fd0 = -2;
 static dev_t fd0_dev;
 static ino_t fd0_ino;
 
-/* Make descriptor 0 a known pipe end that the server never owns. */
+/* Make descriptor 0 a known pipe end that the server never owns. Works when
+ * stdin was closed at start (pipe() then returns 0 and 1): the pipe ends are
+ * first moved out of the way, and every step is checked. */
 static void fd0_guard_open(void)
 {
-    int p[2];
+    int p[2], r, w;
     struct stat st;
     saved_fd0 = dup(0); /* -1 if 0 was closed */
     if (pipe(p) != 0) {
         perror("pipe");
         exit(2);
     }
-    dup2(p[0], 0);
+    r = fcntl(p[0], F_DUPFD, 10);
+    w = fcntl(p[1], F_DUPFD, 10);
+    if (r < 0 || w < 0)
+        exit(2);
     close(p[0]);
     close(p[1]);
-    fstat(0, &st);
+    if (dup2(r, 0) != 0) {
+        perror("dup2");
+        exit(2);
+    }
+    close(r);
+    close(w);
+    if (fstat(0, &st) != 0) {
+        perror("fstat");
+        exit(2);
+    }
     fd0_dev = st.st_dev;
     fd0_ino = st.st_ino;
 }
@@ -173,7 +255,10 @@ static void fd0_guard_close(void)
 static int open_fds(void)
 {
     int n = 0, fd;
-    for (fd = 0; fd < 256; fd++)
+    long lim = sysconf(_SC_OPEN_MAX);
+    if (lim < 0 || lim > 4096)
+        lim = 4096;
+    for (fd = 0; fd < lim; fd++)
         if (fcntl(fd, F_GETFD) != -1)
             n++;
     return n;
@@ -573,6 +658,608 @@ static void test_degraded_mode(void)
     e9p_tcp_destroy(srv);
 }
 
+/* ======================================================================
+ * M002-C: deterministic clock tests (R3, R4, C02, phase telemetry, C03)
+ * ====================================================================== */
+
+#define NOFID 0xffffffffu
+
+static void putn(uint8_t *b, size_t *n, uint64_t v, int bytes)
+{
+    int i;
+    for (i = 0; i < bytes; i++)
+        b[(*n)++] = (uint8_t)(v >> (8 * i));
+}
+
+/* fmt: b h w q s D(ptr,len) as in tests/test_tcp.c */
+static size_t mk(uint8_t *b, uint8_t type, uint16_t tag, const char *fmt, ...)
+{
+    size_t n = 4;
+    va_list ap;
+    va_start(ap, fmt);
+    b[n++] = type;
+    putn(b, &n, tag, 2);
+    for (; *fmt; fmt++) {
+        switch (*fmt) {
+        case 'b': putn(b, &n, (unsigned)va_arg(ap, int), 1); break;
+        case 'h': putn(b, &n, (unsigned)va_arg(ap, int), 2); break;
+        case 'w': putn(b, &n, va_arg(ap, uint32_t), 4); break;
+        case 'q': putn(b, &n, va_arg(ap, uint64_t), 8); break;
+        case 's': {
+            const char *t = va_arg(ap, const char *);
+            size_t l = strlen(t);
+            putn(b, &n, l, 2);
+            memcpy(b + n, t, l);
+            n += l;
+            break;
+        }
+        case 'D': {
+            const void *d = va_arg(ap, const void *);
+            uint32_t l = va_arg(ap, uint32_t);
+            putn(b, &n, l, 4);
+            memcpy(b + n, d, l);
+            n += l;
+            break;
+        }
+        }
+    }
+    va_end(ap);
+    put32(b, (uint32_t)n);
+    return n;
+}
+
+static uint8_t g_tx[4096], g_rx[4096];
+
+/* Send one request and read one reply, pumping the server with timeout 0.
+ * Returns the reply type, 0 on EOF/reset, -1 on timeout. */
+static int rpc(e9p_tcp_server *srv, int fd, size_t n)
+{
+    size_t have = 0, need = 4;
+    int i;
+    send(fd, g_tx, n, MSG_NOSIGNAL);
+    for (i = 0; i < 2000; i++) {
+        struct pollfd p = {fd, POLLIN, 0};
+        ssize_t k;
+        e9p_tcp_run_once(srv, 0);
+        if (poll(&p, 1, 1) <= 0)
+            continue;
+        k = recv(fd, g_rx + have, need - have, 0);
+        if (k == 0 || (k < 0 && errno != EAGAIN))
+            return 0;
+        if (k < 0)
+            continue;
+        have += (size_t)k;
+        if (have == 4) {
+            need = (size_t)g_rx[0] | (size_t)g_rx[1] << 8;
+            if (need < 7 || need > sizeof g_rx)
+                return -1;
+        }
+        if (have == need && have >= 7)
+            return g_rx[4];
+    }
+    return -1;
+}
+
+static int do_version(e9p_tcp_server *srv, int fd)
+{
+    return rpc(srv, fd, mk(g_tx, 100, 0xffff, "ws", 4096u, "9P2000"));
+}
+static int do_attach(e9p_tcp_server *srv, int fd)
+{
+    return rpc(srv, fd, mk(g_tx, 104, 1, "wwss", 1u, NOFID, "nobody", ""));
+}
+
+/* Providers whose callbacks take (fake) time. */
+static e9p_provider adv_prov;
+static int32_t adv_read(void *ctx, const e9p_node *n, uint64_t off,
+                        uint8_t *buf, uint32_t count)
+{
+    g_clock += g_read_adv;
+    return synth_provider.read(ctx, n, off, buf, count);
+}
+static void adv_clunk(void *ctx, const e9p_node *n)
+{
+    g_clock += g_clunk_adv;
+    synth_provider.clunk(ctx, n);
+}
+static void use_adv_provider(e9p_tcp_config *c)
+{
+    adv_prov = synth_provider;
+    adv_prov.read = adv_read;
+    adv_prov.clunk = adv_clunk;
+    c->provider = &adv_prov;
+}
+
+static void cfg_clock(e9p_tcp_config *c)
+{
+    cfg_base(c);
+    c->max_conns = 1;
+    c->max_waiting = 1;
+    c->grace_ms = 100000;
+    c->setup_timeout_ms = 500;
+    c->frame_timeout_ms = 0;
+    c->send_timeout_ms = 0;
+    use_adv_provider(c);
+}
+
+/* Established client with one open fid, so closing it runs a slow clunk. */
+static void establish_with_open_fid(e9p_tcp_server *srv, int fd)
+{
+    CHECK(do_version(srv, fd) == 101);
+    CHECK(do_attach(srv, fd) == 105);
+    CHECK(rpc(srv, fd, mk(g_tx, 110, 2, "wwhs", 1u, 10u, 1, "version")) == 111);
+    CHECK(rpc(srv, fd, mk(g_tx, 112, 3, "wb", 10u, 0)) == 113);
+}
+
+/* R3: the slot is freed by a closing client whose clunk takes 1000 ms (fake)
+ * and the waiter's setup window is 500 ms. The newcomer must get its whole
+ * window from the moment it is really promoted. */
+static void r3_case(int via_hook);
+static e9p_admit evict_first(void *u, const struct sockaddr *p, socklen_t pl,
+                             uint32_t w, const e9p_tcp_conn_info *act,
+                             unsigned n, int *slot)
+{
+    (void)u; (void)p; (void)pl; (void)w;
+    if (n) {
+        *slot = act[0].slot;
+        return E9P_ADMIT_EVICT;
+    }
+    return E9P_ADMIT_HOLD;
+}
+
+static void r3_case(int via_hook)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, b, i;
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    if (via_hook)
+        cfg.admit = evict_first;
+    g_fake = 1;
+    g_clock = 1000000;
+    g_clunk_adv = 1000;
+    srv = e9p_tcp_create(&cfg, &err);
+    CHECK(srv != NULL);
+    a = dial(srv);
+    establish_with_open_fid(srv, a);
+    g_clunk_adv = 0; /* only the close below is slow */
+    b = dial(srv);   /* waiter */
+    /* its Tversion is already sitting in the socket when it is promoted */
+    send(b, g_tx, mk(g_tx, 100, 0xffff, "ws", 4096u, "9P2000"), MSG_NOSIGNAL);
+    g_clunk_adv = via_hook ? 1000 : 0; /* the hook evicts during accept */
+    pump(srv, 3);
+    e9p_tcp_stats_get(srv, &st);
+    if (!via_hook)
+        CHECK(st.waiting == 1 && st.active == 1);
+    g_clunk_adv = 1000;
+    if (!via_hook)
+        close(a); /* the slot is freed by the peer leaving */
+    for (i = 0; i < 4; i++)
+        e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.setup_timeouts == 0);
+    CHECK(st.active == 1 && st.waiting == 0);
+    g_clunk_adv = 0;
+    CHECK(rpc(srv, b, 0) == 101);        /* the Tversion queued while waiting */
+    CHECK(do_attach(srv, b) == 105);     /* and the attach, inside its window */
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.setup_timeouts == 0 && st.timeouts == 0 && st.active == 1);
+    close(a);
+    close(b);
+    e9p_tcp_destroy(srv);
+}
+
+static void test_r3_promotion_clock(void)
+{
+    r3_case(0); /* freed by the peer closing */
+    r3_case(1); /* freed by an admission hook eviction */
+}
+
+/* Strict version of the scenario: the newcomer is silent after Tversion, so
+ * the full window must elapse AFTER promotion before it is reaped. */
+static void test_r3_window_starts_at_promotion(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, b, i;
+    uint64_t t_promoted;
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    g_fake = 1;
+    g_clock = 5000000;
+    g_clunk_adv = 0;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    establish_with_open_fid(srv, a);
+    b = dial(srv);
+    send(b, g_tx, mk(g_tx, 100, 0xffff, "ws", 4096u, "9P2000"), MSG_NOSIGNAL);
+    g_clock += 800; /* b has queued 800 ms: more than its setup window */
+    g_clunk_adv = 1000;
+    close(a);
+    for (i = 0; i < 3; i++)
+        e9p_tcp_run_once(srv, 0);
+    t_promoted = g_clock; /* after the slow clunk */
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.active == 1 && st.setup_timeouts == 0 && st.rejected == 0);
+    g_clunk_adv = 0;
+    g_clock = t_promoted + 499;
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.active == 1 && st.setup_timeouts == 0);
+    g_clock = t_promoted + 500;
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.active == 0 && st.setup_timeouts == 1);
+    close(b);
+    e9p_tcp_destroy(srv);
+}
+
+/* Priority rule: a free slot promotes a waiter even if its grace period ran
+ * out in the same instant; with the slot still taken the same waiter is
+ * refused. (docs/transport.md section 4) */
+static void test_grace_vs_free_slot_priority(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, b;
+
+    /* (1) slot taken by an established client, grace over: refused */
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.grace_ms = 300;
+    g_fake = 1;
+    g_clock = 1000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(do_version(srv, a) == 101 && do_attach(srv, a) == 105);
+    b = dial(srv);
+    pump(srv, 2);
+    g_clock += 1000;
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.rejected == 1 && st.waiting == 0 && st.active == 1);
+    close(a);
+    close(b);
+    e9p_tcp_destroy(srv);
+
+    /* (2) the slot is freed by the SETUP deadline in the same sweep in which
+     * the waiter's grace has also run out: the free slot wins, the waiter is
+     * promoted (expiry sweep first, then admission, docs/transport.md s.4) */
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.grace_ms = 300;
+    g_fake = 1;
+    g_clock = 1000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv); /* silent: setup window 500 */
+    b = dial(srv);
+    pump(srv, 2);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.active == 1 && st.waiting == 1);
+    g_clock += 1000;
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.rejected == 0);
+    CHECK(st.active == 1 && st.waiting == 0); /* b promoted, with a fresh window */
+    g_clock += 499;
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.active == 1);
+    close(a);
+    close(b);
+    e9p_tcp_destroy(srv);
+}
+
+/* R4: send deadline judged with a fresh clock before a POLLOUT write. */
+static int send_case(uint64_t advance)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, got;
+    uint8_t b[64];
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.setup_timeout_ms = 0;
+    cfg.send_timeout_ms = 100;
+    g_fake = 1;
+    g_clock = 2000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(do_version(srv, a) == 101);
+    CHECK(do_attach(srv, a) == 105);
+    g_send_eagain = 1; /* the reply to the next request is left pending */
+    send(a, g_tx, mk(g_tx, 124, 7, "w", 1u), MSG_NOSIGNAL);
+    usleep(2000);
+    e9p_tcp_run_once(srv, 0); /* ONE iteration: request in, reply queued */
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.partial_sends == 1 && st.timeouts == 0);
+    g_poll_advance = advance; /* poll() "slept" this long */
+    e9p_tcp_run_once(srv, 0);
+    g_poll_advance = 0;
+    e9p_tcp_stats_get(srv, &st);
+    {
+        struct pollfd p = {a, POLLIN, 0};
+        got = poll(&p, 1, 50) > 0 && recv(a, b, sizeof b, 0) > 4;
+    }
+    CHECK(got == (st.timeouts == 0));
+    if (advance >= 100)
+        CHECK(st.timeouts == 1 && st.active == 0);
+    else
+        CHECK(st.timeouts == 0 && st.active == 1);
+    close(a);
+    e9p_tcp_destroy(srv);
+    return got;
+}
+
+static void test_r4_send_deadline_boundary(void)
+{
+    CHECK(send_case(99) == 1);   /* on time: delivered */
+    CHECK(send_case(100) == 0);  /* exactly at the deadline: closed */
+    CHECK(send_case(1000) == 0); /* late progress must not erase the delay */
+}
+
+/* R4 second half: a slow provider callback must not eat the send budget. */
+static void test_r4_send_progress_dated_after_callback(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a;
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.setup_timeout_ms = 0;
+    cfg.send_timeout_ms = 500;
+    g_fake = 1;
+    g_clock = 3000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    establish_with_open_fid(srv, a);
+    g_read_adv = 1000; /* the provider read takes 1000 ms */
+    g_send_eagain = 1;
+    send(a, g_tx, mk(g_tx, 116, 9, "wqw", 10u, (uint64_t)0, 10u), MSG_NOSIGNAL);
+    usleep(2000);
+    e9p_tcp_run_once(srv, 0); /* ONE iteration: request in, reply queued */
+    g_read_adv = 0;
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.partial_sends == 1 && st.timeouts == 0 && st.active == 1);
+    e9p_tcp_run_once(srv, 0); /* now the reply drains: it was queued just now */
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.timeouts == 0 && st.active == 1);
+    close(a);
+    e9p_tcp_destroy(srv);
+}
+
+/* C02: the final pre-dispatch check. The frame completes inside the same recv
+ * loop, then 1000 ms pass before dispatch: the sweep and the check at the top
+ * of the iteration cannot see it, only the check right before dispatch. */
+static void late_dispatch_case(int late)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a;
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.setup_timeout_ms = 0;
+    cfg.frame_timeout_ms = 400;
+    g_fake = 1;
+    g_clock = 4000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(do_version(srv, a) == 101);
+    CHECK(do_attach(srv, a) == 105);
+    CHECK(rpc(srv, a, mk(g_tx, 110, 2, "wwhss", 1u, 10u, 2, "gpio", "led")) == 111);
+    CHECK(rpc(srv, a, mk(g_tx, 112, 3, "wb", 10u, 1)) == 113);
+    g_recv_ok = 0;
+    g_recv_adv_on = 2; /* 1st recv: header, 2nd: body completes the frame */
+    g_recv_adv = late ? 1000 : 10;
+    send(a, g_tx, mk(g_tx, 118, 4, "wqD", 10u, (uint64_t)0, "1", 1u), MSG_NOSIGNAL);
+    e9p_tcp_run_once(srv, 0);
+    g_recv_adv_on = 0;
+    e9p_tcp_stats_get(srv, &st);
+    if (late) {
+        CHECK(sy.writes == 0 && sy.led == 0);
+        CHECK(st.timeouts == 1 && st.active == 0);
+    } else {
+        CHECK(sy.writes == 1 && sy.led == 1);
+        CHECK(st.timeouts == 0 && st.active == 1);
+    }
+    close(a);
+    e9p_tcp_destroy(srv);
+}
+
+static void test_c02_final_predispatch_check(void)
+{
+    late_dispatch_case(0);
+    late_dispatch_case(1);
+}
+
+/* Telemetry: only a Tversion the core really handled renegotiates. */
+static void test_malformed_tversion_does_not_renegotiate(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, remaining;
+    static const uint8_t short_tversion[7] = {7, 0, 0, 0, 100, 0x34, 0x12};
+
+    for (remaining = 0; remaining < 2; remaining++) {
+        synth_init(&sy);
+        reset_hooks();
+        cfg_clock(&cfg);
+        g_fake = 1;
+        g_clock = 6000000;
+        srv = e9p_tcp_create(&cfg, &err);
+        a = dial(srv);
+        CHECK(do_version(srv, a) == 101);
+        CHECK(do_attach(srv, a) == 105);
+        if (!remaining) /* last fid clunked: zero fids, still established */
+            CHECK(rpc(srv, a, mk(g_tx, 120, 4, "w", 1u)) == 121);
+        memcpy(g_tx, short_tversion, sizeof short_tversion);
+        CHECK(rpc(srv, a, sizeof short_tversion) == 107); /* Rerror, no reset */
+        e9p_tcp_stats_get(srv, &st);
+        CHECK(st.renegotiations == 0);
+        g_clock += 5000; /* far past the window: established stays exempt */
+        e9p_tcp_run_once(srv, 0);
+        e9p_tcp_stats_get(srv, &st);
+        CHECK(st.setup_timeouts == 0 && st.active == 1);
+        CHECK(rpc(srv, a, mk(g_tx, 124, 5, "w", 1u)) ==
+              (remaining ? 125 : 107)); /* fid 1 gone in the first case */
+        close(a);
+        e9p_tcp_destroy(srv);
+    }
+    /* A Tversion the core handles but refuses (msize too small) DID reset. */
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    g_fake = 1;
+    g_clock = 6000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(do_version(srv, a) == 101 && do_attach(srv, a) == 105);
+    CHECK(rpc(srv, a, mk(g_tx, 100, 0xffff, "ws", 100u, "9P2000")) == 107);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.renegotiations == 1);
+    g_clock += 500;
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.active == 0); /* new window applies */
+    close(a);
+    e9p_tcp_destroy(srv);
+}
+
+/* C03: a persistently failing accept() does not spin; the listener rests,
+ * established sessions keep being served, and recovery is automatic. */
+static void test_accept_error_pause(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, i, pend;
+    struct sockaddr_in addr;
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.max_conns = 2;
+    cfg.setup_timeout_ms = 0;
+    g_fake = 1;
+    g_clock = 7000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(do_version(srv, a) == 101 && do_attach(srv, a) == 105);
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(e9p_tcp_port(srv));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    pend = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    (void)connect(pend, (struct sockaddr *)&addr, sizeof addr);
+    usleep(2000);
+    g_accept_errno = EMFILE;
+    g_accept_calls = 0;
+    g_poll_advance = 10; /* 10 ms per iteration */
+    for (i = 0; i < 40; i++) {
+        e9p_tcp_run_once(srv, 0);
+        if (i % 8 == 0)
+            CHECK(rpc(srv, a, mk(g_tx, 124, 5, "w", 1u)) == 125); /* served */
+    }
+    /* 40+ iterations x 10 ms = ~400 ms+ of fake time: at most ~5 attempts */
+    CHECK(g_accept_calls >= 1 && g_accept_calls <= 8);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.accept_errors == g_accept_calls);
+    g_accept_errno = 0;
+    g_clock += 200;
+    g_poll_advance = 0;
+    for (i = 0; i < 5; i++)
+        e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.active == 2); /* the queued connection was admitted after all */
+    close(pend);
+    close(a);
+    e9p_tcp_destroy(srv);
+}
+
+/* C04 limits and diagnostics */
+static void test_sockopt_limits_and_readback(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    int err, fd;
+    e9p_tcp_sockopt_report r;
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_base(&cfg);
+    cfg.user_timeout_ms = (uint32_t)INT_MAX + 1u;
+    CHECK(e9p_tcp_create(&cfg, &err) == NULL && err == EINVAL);
+    cfg.user_timeout_ms = 3000;
+    srv = e9p_tcp_create(&cfg, &err);
+    fd = dial(srv);
+    CHECK(try_version(srv, fd) == 1);
+    CHECK(e9p_tcp_sockopts_last(srv, &r) == 0 && r.user_timeout_ms == 3000);
+    CHECK(!r.refused && !r.degraded && r.readback_failed == 0);
+    close(fd);
+    e9p_tcp_destroy(srv);
+
+    /* a refused connection is flagged as such in the report */
+    cfg_base(&cfg);
+    reset_hooks();
+    srv = e9p_tcp_create(&cfg, &err);
+    g_fail_opt_level = IPPROTO_TCP;
+    g_fail_opt_name = TCP_KEEPCNT;
+    fd = dial(srv);
+    CHECK(try_version(srv, fd) != 1);
+    CHECK(e9p_tcp_sockopts_last(srv, &r) == 0 && r.refused && r.degraded);
+    close(fd);
+    e9p_tcp_destroy(srv);
+}
+
+/* M04: the server log carries the msize values really exchanged. */
+static void test_version_log_has_both_msizes(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    int err, a;
+    char line[256];
+    int found = 0;
+    FILE *f = tmpfile();
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_base(&cfg);
+    cfg.msize_max = 4096;
+    cfg.log = f;
+    cfg.log_level = 1;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(rpc(srv, a, mk(g_tx, 100, 0xffff, "ws", 8192u, "9P2000")) == 101);
+    rewind(f);
+    while (fgets(line, sizeof line, f))
+        if (strstr(line, "Tversion msize=8192 -> Rversion msize=4096"))
+            found++;
+    CHECK(found == 1);
+    close(a);
+    e9p_tcp_destroy(srv);
+    fclose(f);
+}
+
 int main(void)
 {
     test_alloc_failure_sweep();
@@ -582,6 +1269,16 @@ int main(void)
     test_required_option_failure_refuses();
     test_optional_option_failure_serves();
     test_degraded_mode();
+    test_r3_promotion_clock();
+    test_r3_window_starts_at_promotion();
+    test_grace_vs_free_slot_priority();
+    test_r4_send_deadline_boundary();
+    test_r4_send_progress_dated_after_callback();
+    test_c02_final_predispatch_check();
+    test_malformed_tversion_does_not_renegotiate();
+    test_accept_error_pause();
+    test_sockopt_limits_and_readback();
+    test_version_log_has_both_msizes();
     printf("test_tcp_faults: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

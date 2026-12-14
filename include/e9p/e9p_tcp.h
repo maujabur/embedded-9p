@@ -127,17 +127,20 @@ typedef struct e9p_tcp_stats {
     uint64_t setup_timeouts; /* subset of timeouts: setup window expired   */
     uint64_t renegotiations; /* Tversion on an established connection      */
     uint64_t accept_budget_hits; /* accept rounds cut at ACCEPTS_PER_TURN  */
+    uint64_t accept_errors;  /* accept() failures other than EAGAIN/EINTR;
+                                each pauses the LISTENER for 100 ms        */
     uint64_t sockopt_required_failed; /* REQUIRED options that failed (each) */
     uint64_t sockopt_optional_failed; /* OPTIONAL options that failed (each) */
     uint64_t sockopt_refused;  /* connections refused for a REQUIRED failure */
     uint64_t sockopt_degraded; /* connections served degraded (opt-in)       */
+    uint64_t sockopt_readback_failed; /* getsockopt gaps: diagnostics only   */
     uint64_t partial_sends; /* replies that needed more than one send()   */
     unsigned active, waiting;
     unsigned peak_active;
     unsigned peak_fids;     /* highest fid count seen on any session      */
 } e9p_tcp_stats;
 
-/* What the kernel reports for the most recently accepted connection after
+/* What the kernel reports for the most recently TUNED socket after
  * the options were applied (read back with getsockopt, so it shows the
  * EFFECTIVE value, not the requested one). -1 = could not be read. Linux
  * reports SO_SNDBUF/SO_RCVBUF doubled. Nothing here is claimed for lwIP. */
@@ -147,7 +150,11 @@ typedef struct e9p_tcp_sockopt_report {
     int user_timeout_ms;
     int sndbuf, rcvbuf;
     unsigned required_failed, optional_failed; /* options that failed here */
-    int degraded;                              /* served with a weaker policy */
+    unsigned readback_failed;  /* values above that could not be read back;
+                                  diagnostics only, never affects service */
+    int degraded;  /* a REQUIRED option failed (served only if allowed)     */
+    int refused;   /* the connection was refused for that reason: the values
+                      describe a socket that was closed, not one being served */
 } e9p_tcp_sockopt_report;
 
 /* Fill with safe defaults: 127.0.0.1:5640, msize 8192, 64 fids (32 is the
@@ -177,8 +184,8 @@ void e9p_tcp_stop(e9p_tcp_server *srv);
 
 void e9p_tcp_stats_get(const e9p_tcp_server *srv, e9p_tcp_stats *out);
 
-/* Effective socket options of the most recently accepted connection that was not refused. Returns
- * 0, or -1 if no connection has been admitted yet. */
+/* Effective socket options of the most recently tuned socket (check
+ * `refused`: that socket was closed). Returns 0, or -1 if none was tuned yet. */
 int e9p_tcp_sockopts_last(const e9p_tcp_server *srv,
                           e9p_tcp_sockopt_report *out);
 

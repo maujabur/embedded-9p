@@ -1309,6 +1309,49 @@ static void test_accept_budget_fairness(void)
     e9p_tcp_destroy(e.srv);
 }
 
+/* Disconnected waiters are dropped even while the listener stays readable
+ * (a flood used to skip the cleanup in every such round). */
+static void tweak_waiters(e9p_tcp_config *c)
+{
+    c->max_conns = 1;
+    c->max_waiting = 4;
+    c->grace_ms = 60000;
+    c->setup_timeout_ms = 0;
+    c->frame_timeout_ms = 0;
+}
+
+static void test_dead_waiters_cleaned_under_flood(void)
+{
+    enum { ROUNDS = 12 };
+    env e;
+    int a, r, fds[ROUNDS], i;
+    unsigned worst_waiting = 0;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_waiters);
+    a = dial(&e);
+    CHECK(handshake(&e, a, 8192) == 0); /* holds the only slot */
+    for (r = 0; r < ROUNDS; r++) {
+        fds[r] = dial_nb(&e); /* keeps the listener readable every round */
+        usleep(2000);
+        if (r >= 2) { /* the connection from two rounds ago leaves */
+            close(fds[r - 2]);
+            fds[r - 2] = -1;
+        }
+        e9p_tcp_run_once(e.srv, 0);
+        e9p_tcp_stats_get(e.srv, &st);
+        if (r >= 4 && st.waiting > worst_waiting)
+            worst_waiting = st.waiting;
+    }
+    CHECK(worst_waiting <= 3); /* never the full queue of dead peers */
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.rejected == 0 || st.waiting <= 3);
+    for (i = 0; i < ROUNDS; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+    close(a);
+    e9p_tcp_destroy(e.srv);
+}
+
 int main(void)
 {
     test_basic_and_fragmentation();
@@ -1338,6 +1381,7 @@ int main(void)
     test_setup_phases_visible();
     test_late_frame_not_dispatched();
     test_accept_budget_fairness();
+    test_dead_waiters_cleaned_under_flood();
     printf("test_tcp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

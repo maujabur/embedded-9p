@@ -19,6 +19,7 @@
 
 #define FRAMES_PER_TURN 16 /* fairness: frames served per connection per wake */
 #define TICK_MS 100        /* longest poll sleep while timers are armed      */
+#define ACCEPT_PAUSE_MS 100 /* listener rest after a failing accept()        */
 
 /* Test seam (src/posix/e9p_tcp_hooks.h). Production builds use libc. */
 #ifdef E9P_TCP_TEST_HOOKS
@@ -28,12 +29,22 @@
 #define X_FREE e9p_hk_free
 #define X_SETSOCKOPT e9p_hk_setsockopt
 #define X_CLOSE e9p_hk_close
+#define X_NOW e9p_hk_now_ms
+#define X_POLL e9p_hk_poll
+#define X_ACCEPT4 e9p_hk_accept4
+#define X_RECV e9p_hk_recv
+#define X_SEND e9p_hk_send
 #else
 #define X_CALLOC calloc
 #define X_MALLOC malloc
 #define X_FREE free
 #define X_SETSOCKOPT setsockopt
 #define X_CLOSE close
+#define X_NOW now_ms_real
+#define X_POLL poll
+#define X_ACCEPT4 accept4
+#define X_RECV recv
+#define X_SEND send
 #endif
 
 typedef struct conn {
@@ -74,15 +85,27 @@ struct e9p_tcp_server {
     unsigned fid_peak;
     e9p_tcp_sockopt_report last_opts;
     int have_opts;
+    uint64_t accept_pause_until; /* listener not polled before this time */
+    int accept_paused;
 };
 
 /* ---- small helpers ---------------------------------------------------- */
 
-static uint64_t now_ms(void)
+/* Monotonic milliseconds. Always read the clock at the moment a timestamp is
+ * needed: callbacks (provider clunk/read, the admission hook, logging) can take
+ * long, and a value sampled before them would charge their time to someone
+ * else's deadline. */
+#ifndef E9P_TCP_TEST_HOOKS
+static uint64_t now_ms_real(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+#endif
+static uint64_t now_ms(void)
+{
+    return X_NOW();
 }
 
 static void logf_(const e9p_tcp_server *s, const char *fmt, ...)
@@ -142,11 +165,19 @@ static int set_opt(e9p_tcp_server *s, e9p_tcp_sockopt_report *r, int fd,
     return -1;
 }
 
-static int get_int(int fd, int level, int name)
+/* Read back what is in force. A failed read yields -1 and is COUNTED as a
+ * diagnostic gap; it never changes whether the connection is served. */
+static int get_int(e9p_tcp_server *s, e9p_tcp_sockopt_report *r, int fd,
+                   int level, int name)
 {
-    int v = 0;
+    unsigned v = 0; /* every option read here is a non-negative int/unsigned */
     socklen_t l = sizeof v;
-    return getsockopt(fd, level, name, &v, &l) == 0 ? v : -1;
+    if (getsockopt(fd, level, name, &v, &l) != 0 || v > (unsigned)INT_MAX) {
+        r->readback_failed++;
+        s->st.sockopt_readback_failed++;
+        return -1;
+    }
+    return (int)v;
 }
 
 /* Returns 0 to serve the connection, -1 to refuse it. */
@@ -185,15 +216,16 @@ static int tune_socket(e9p_tcp_server *s, int fd)
                 sizeof(int), 0, "SO_RCVBUF");
 
     /* What is actually in force now, as the kernel reports it. */
-    r.nodelay = get_int(fd, IPPROTO_TCP, TCP_NODELAY);
-    r.keepalive = get_int(fd, SOL_SOCKET, SO_KEEPALIVE);
-    r.keepidle_s = get_int(fd, IPPROTO_TCP, TCP_KEEPIDLE);
-    r.keepintvl_s = get_int(fd, IPPROTO_TCP, TCP_KEEPINTVL);
-    r.keepcnt = get_int(fd, IPPROTO_TCP, TCP_KEEPCNT);
-    r.user_timeout_ms = get_int(fd, IPPROTO_TCP, TCP_USER_TIMEOUT);
-    r.sndbuf = get_int(fd, SOL_SOCKET, SO_SNDBUF);
-    r.rcvbuf = get_int(fd, SOL_SOCKET, SO_RCVBUF);
+    r.nodelay = get_int(s, &r, fd, IPPROTO_TCP, TCP_NODELAY);
+    r.keepalive = get_int(s, &r, fd, SOL_SOCKET, SO_KEEPALIVE);
+    r.keepidle_s = get_int(s, &r, fd, IPPROTO_TCP, TCP_KEEPIDLE);
+    r.keepintvl_s = get_int(s, &r, fd, IPPROTO_TCP, TCP_KEEPINTVL);
+    r.keepcnt = get_int(s, &r, fd, IPPROTO_TCP, TCP_KEEPCNT);
+    r.user_timeout_ms = get_int(s, &r, fd, IPPROTO_TCP, TCP_USER_TIMEOUT);
+    r.sndbuf = get_int(s, &r, fd, SOL_SOCKET, SO_SNDBUF);
+    r.rcvbuf = get_int(s, &r, fd, SOL_SOCKET, SO_RCVBUF);
     r.degraded = r.required_failed > 0;
+    r.refused = r.required_failed > 0 && !s->cfg.allow_degraded_sockopts;
     s->last_opts = r;
     s->have_opts = 1;
     logf_(s, "sockopts nodelay=%d keepalive=%d idle=%d intvl=%d cnt=%d "
@@ -202,8 +234,11 @@ static int tune_socket(e9p_tcp_server *s, int fd)
           r.nodelay, r.keepalive, r.keepidle_s, r.keepintvl_s, r.keepcnt,
           r.user_timeout_ms, r.sndbuf, r.rcvbuf, r.required_failed,
           r.optional_failed);
+    if (r.readback_failed)
+        logf_(s, "sockopt read-back failed for %u option(s): effective "
+                 "values unknown (service unaffected)", r.readback_failed);
     if (r.required_failed) {
-        if (!s->cfg.allow_degraded_sockopts) {
+        if (r.refused) {
             s->st.sockopt_refused++;
             return -1;
         }
@@ -256,11 +291,16 @@ static void conn_close(e9p_tcp_server *s, conn *c, const char *why)
     s->st.active--;
 }
 
+/* Admission starts the setup window. The clock is read HERE, at the actual
+ * promotion, not taken from the caller: the caller's value predates any
+ * callback that ran while freeing the slot (clunk, hook) and would charge that
+ * time to the newcomer. Queue time (grace) is a separate budget, see
+ * admit_waiting(). */
 static void conn_start(e9p_tcp_server *s, conn *c, int fd,
-                       const struct sockaddr_storage *peer, socklen_t plen,
-                       uint64_t now)
+                       const struct sockaddr_storage *peer, socklen_t plen)
 {
     char ps[64];
+    uint64_t now = now_ms();
     c->fd = fd;
     c->rx_have = 0;
     c->rx_need = 4;
@@ -320,13 +360,21 @@ static uint32_t setup_left(const e9p_tcp_server *s, const conn *c, uint64_t now)
     return used < s->cfg.setup_timeout_ms ? s->cfg.setup_timeout_ms - used : 0;
 }
 
-/* Promote, evict, expire. Called once per loop iteration and after accept. */
+/* Promote, evict, expire. Called once per loop iteration and after accept.
+ * Priority (documented in docs/transport.md section 4): for each waiter, in
+ * queue order, (1) a free slot promotes it, even if its grace period has just
+ * run out; (2) otherwise the admission hook decides (REJECT, EVICT or HOLD);
+ * (3) otherwise an expired grace period refuses it. The clock is re-read for
+ * every waiter because hook and clunk callbacks may take time. */
 static void admit_waiting(e9p_tcp_server *s, uint64_t now)
 {
     unsigned i = 0;
     while (i < s->n_w) {
-        waiter *w = &s->w[i];
-        conn *slot = free_slot(s);
+        waiter *w;
+        conn *slot;
+        now = now_ms();
+        w = &s->w[i];
+        slot = free_slot(s);
         if (slot) {
             int fd = w->fd;
             struct sockaddr_storage peer = w->peer;
@@ -334,7 +382,7 @@ static void admit_waiting(e9p_tcp_server *s, uint64_t now)
             memmove(&s->w[i], &s->w[i + 1],
                     (s->n_w - i - 1) * sizeof s->w[0]);
             s->n_w--;
-            conn_start(s, slot, fd, &peer, plen, now);
+            conn_start(s, slot, fd, &peer, plen);
             continue; /* same index now names the next waiter */
         }
         if (s->cfg.admit) {
@@ -388,13 +436,25 @@ static void do_accept(e9p_tcp_server *s)
     while (budget > 0) {
         struct sockaddr_storage peer;
         socklen_t plen = sizeof peer;
-        int fd = accept4(s->lfd, (struct sockaddr *)&peer, &plen,
-                         SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd = X_ACCEPT4(s->lfd, (struct sockaddr *)&peer, &plen,
+                           SOCK_NONBLOCK | SOCK_CLOEXEC);
         budget--; /* every attempt counts, including EINTR */
         if (fd < 0) {
-            if (errno == EINTR)
+            int e = errno;
+            if (e == EINTR)
                 continue;
-            return; /* EAGAIN, or a transient accept error */
+            if (e == EAGAIN || e == EWOULDBLOCK)
+                return; /* queue drained */
+            /* EMFILE, ENFILE, ENOBUFS, ENOMEM, ECONNABORTED...: the pending
+             * connection stays queued and the listener stays readable, so
+             * retrying at once would spin. Stop polling ONLY the listener for
+             * ACCEPT_PAUSE_MS; established sessions and timers go on. */
+            s->st.accept_errors++;
+            s->accept_paused = 1;
+            s->accept_pause_until = now_ms() + ACCEPT_PAUSE_MS;
+            logf_(s, "accept failed: %s; listener paused %u ms", strerror(e),
+                  (unsigned)ACCEPT_PAUSE_MS);
+            return;
         }
         if (!free_slot(s) && s->n_w >= s->cfg.max_waiting) {
             char ps[64];
@@ -425,14 +485,15 @@ static void do_accept(e9p_tcp_server *s)
 /* ---- request serving -------------------------------------------------- */
 
 /* 1 = reply still queued, 0 = fully sent, -1 = close */
-static int conn_flush(e9p_tcp_server *s, conn *c, uint64_t now)
+static int conn_flush(e9p_tcp_server *s, conn *c)
 {
     while (c->tx_off < c->tx_len) {
-        ssize_t n = send(c->fd, c->tx + c->tx_off, c->tx_len - c->tx_off,
-                         MSG_NOSIGNAL);
+        ssize_t n = X_SEND(c->fd, c->tx + c->tx_off, c->tx_len - c->tx_off,
+                           MSG_NOSIGNAL);
         if (n > 0) {
+            /* progress is dated when it happens, not before a callback */
+            c->t_tx_progress = c->t_last_io = now_ms();
             c->tx_off += (size_t)n;
-            c->t_tx_progress = c->t_last_io = now;
             s->st.bytes_tx += (uint64_t)n;
             continue;
         }
@@ -455,6 +516,17 @@ static void log_exchange(const e9p_tcp_server *s, const conn *c)
     peer_str(&c->peer, ps, sizeof ps);
     rt = c->rx[4];
     tt = c->tx[4];
+    if (rt == 100 && tt == 101 && c->rx_need >= 11 && c->tx_len >= 11) {
+        /* Tversion/Rversion: the two msize values that were really on the
+         * wire (client request, value accepted by the core). Experiment
+         * scripts read these; do not reformat (tests/lib_msize.sh). */
+        uint32_t req = (uint32_t)c->rx[7] | (uint32_t)c->rx[8] << 8 |
+                       (uint32_t)c->rx[9] << 16 | (uint32_t)c->rx[10] << 24;
+        uint32_t acc = (uint32_t)c->tx[7] | (uint32_t)c->tx[8] << 8 |
+                       (uint32_t)c->tx[9] << 16 | (uint32_t)c->tx[10] << 24;
+        logf_(s, "  %s Tversion msize=%u -> Rversion msize=%u", ps,
+              (unsigned)req, (unsigned)acc);
+    }
     if (tt == 107 && c->tx_len >= 9) { /* Rerror: show the text */
         unsigned n = (unsigned)(c->tx[7] | (c->tx[8] << 8));
         if (n > c->tx_len - 9)
@@ -498,11 +570,25 @@ static void deadline_count(e9p_tcp_server *s, int d)
         s->st.setup_timeouts++;
 }
 
-/* Lifecycle bookkeeping after the core handled one request. */
-static void phase_after(e9p_tcp_server *s, conn *c, uint8_t ttype,
-                        uint64_t now)
+/* Would the core reach its Tversion handler (which resets the session) for
+ * the complete frame in c->rx? It does exactly when the frame unpacks cleanly
+ * with type Tversion; a malformed Tversion gets an Rerror and NO reset. The
+ * raw type byte alone is not enough. */
+static int frame_is_tversion(const e9p_tcp_server *s, const conn *c)
 {
-    if (ttype == E9P_TVERSION && c->established) {
+    e9p_msg m;
+    uint32_t limit = e9p_session_msize(c->sess);
+    if (!limit)
+        limit = s->cfg.msize_max;
+    return e9p_unpack(c->rx, c->rx_need, limit, &m) == E9P_OK &&
+           m.type == E9P_TVERSION;
+}
+
+/* Lifecycle bookkeeping after the core handled one request. */
+static void phase_after(e9p_tcp_server *s, conn *c, int was_tversion)
+{
+    uint64_t now = now_ms();
+    if (was_tversion && c->established) {
         /* The core reset the session: a new negotiation, a new bounded window.
          * Repeating Tversion while NOT established changes nothing. */
         c->established = 0;
@@ -536,7 +622,7 @@ static int conn_serve(e9p_tcp_server *s, conn *c)
             return -1;
         }
         while (c->rx_have < c->rx_need) {
-            ssize_t n = recv(c->fd, c->rx + c->rx_have,
+            ssize_t n = X_RECV(c->fd, c->rx + c->rx_have,
                              c->rx_need - c->rx_have, 0);
             if (n > 0) {
                 if (c->rx_have == 0)
@@ -584,7 +670,7 @@ static int conn_serve(e9p_tcp_server *s, conn *c)
         }
         {
             size_t tx_len = 0;
-            uint8_t ttype = c->rx[4];
+            int is_tversion = frame_is_tversion(s, c);
             e9p_result r = e9p_session_handle(c->sess, c->rx, c->rx_need,
                                               c->tx, s->cfg.msize_max,
                                               &tx_len);
@@ -598,18 +684,18 @@ static int conn_serve(e9p_tcp_server *s, conn *c)
                 c->close_why = "core dropped";
                 return -1;
             }
-            phase_after(s, c, ttype, now);
+            phase_after(s, c, is_tversion);
             if (r == E9P_DONE) {
                 int f;
                 c->tx_len = tx_len;
                 c->tx_off = 0;
+                c->t_tx_progress = now_ms(); /* queued after the callbacks */
                 log_exchange(s, c);
-                f = conn_flush(s, c, now);
+                f = conn_flush(s, c);
                 if (f < 0)
                     return -1;
                 if (f > 0) {
                     s->st.partial_sends++;
-                    c->t_tx_progress = now;
                     return 0; /* stop reading until the reply drains */
                 }
             }
@@ -637,7 +723,8 @@ e9p_tcp_server *e9p_tcp_create(const e9p_tcp_config *cfg, int *err)
         cfg->max_waiting > E9P_TCP_MAX_WAITING || cfg->max_fids < 1 ||
         cfg->msize_max < E9P_MSIZE_MIN ||
         cfg->keepalive_idle_s > INT_MAX || cfg->keepalive_intvl_s > INT_MAX ||
-        cfg->keepalive_cnt > INT_MAX || cfg->sndbuf < 0 || cfg->rcvbuf < 0)
+        cfg->keepalive_cnt > INT_MAX || cfg->user_timeout_ms > INT_MAX ||
+        cfg->sndbuf < 0 || cfg->rcvbuf < 0)
         return NULL;
     s = X_CALLOC(1, sizeof *s);
     if (!s) {
@@ -691,7 +778,8 @@ e9p_tcp_server *e9p_tcp_create(const e9p_tcp_config *cfg, int *err)
         e = errno;
         goto fail;
     }
-    (void)X_SETSOCKOPT(s->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (X_SETSOCKOPT(s->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0)
+        s->st.sockopt_optional_failed++; /* listener: restart may need a wait */
     if (bind(s->lfd, (struct sockaddr *)&a, sizeof a) < 0 ||
         listen(s->lfd, 8) < 0 ||
         getsockname(s->lfd, (struct sockaddr *)&a, &alen) < 0) {
@@ -719,10 +807,27 @@ void e9p_tcp_stop(e9p_tcp_server *srv)
     srv->stop = 1;
 }
 
+/* Drop queued connections whose peer already closed. A peek reads nothing:
+ * 0 means orderly close, ECONNRESET and friends mean reset; data (a queued
+ * Tversion) or EAGAIN mean the peer is still there. */
+static void waiters_drop_dead(e9p_tcp_server *s)
+{
+    unsigned i = 0;
+    while (i < s->n_w) {
+        char b;
+        ssize_t r = recv(s->w[i].fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                       errno != EINTR))
+            waiter_drop(s, i, "peer left while waiting", 0);
+        else
+            i++;
+    }
+}
+
 /* Close every connection whose deadline has passed. Tolerance: a deadline is
  * noticed at the next loop iteration, i.e. within TICK_MS plus however long
  * the loop was blocked elsewhere (provider callbacks, other connections). */
-static void expire_deadlines(e9p_tcp_server *s, uint64_t now)
+static void expire_deadlines(e9p_tcp_server *s)
 {
     unsigned i;
     for (i = 0; i < s->cfg.max_conns; i++) {
@@ -730,7 +835,8 @@ static void expire_deadlines(e9p_tcp_server *s, uint64_t now)
         int d;
         if (c->fd < 0)
             continue;
-        d = deadline_hit(s, c, now);
+        /* fresh clock per connection: closing one runs provider clunk */
+        d = deadline_hit(s, c, now_ms());
         if (d != DL_NONE) {
             deadline_count(s, d);
             conn_close(s, c, deadline_name(d));
@@ -742,20 +848,23 @@ int e9p_tcp_run_once(e9p_tcp_server *s, int timeout_ms)
 {
     unsigned i, n = 0, nw_pos, k;
     unsigned conn_of[E9P_TCP_MAX_CONNS];
-    uint64_t now;
-    int timers = 0, rc, accepted = 0;
+    int timers = 0, rc;
 
     if (s->stop)
         return -1;
-    now = now_ms();
     /* Deadlines first: a connection that is already late is closed before
      * any of its pending input is read, so late input has no effect. */
-    expire_deadlines(s, now);
-    admit_waiting(s, now);
+    expire_deadlines(s);
+    admit_waiting(s, now_ms());
 
-    s->pfd[n].fd = s->lfd;
+    if (s->accept_paused && now_ms() >= s->accept_pause_until)
+        s->accept_paused = 0;
+    /* A negative fd is ignored by poll(): the listener rests, nothing else. */
+    s->pfd[n].fd = s->accept_paused ? -1 : s->lfd;
     s->pfd[n].events = POLLIN;
     s->pfd[n].revents = 0;
+    if (s->accept_paused)
+        timers = 1;
     n++;
     for (i = 0; i < s->cfg.max_conns; i++) {
         conn *c = &s->c[i];
@@ -780,15 +889,13 @@ int e9p_tcp_run_once(e9p_tcp_server *s, int timeout_ms)
     if (timers && (timeout_ms < 0 || timeout_ms > TICK_MS))
         timeout_ms = TICK_MS;
 
-    rc = poll(s->pfd, n, timeout_ms);
+    rc = X_POLL(s->pfd, n, timeout_ms);
     if (rc < 0 && errno != EINTR)
         return -1;
-    now = now_ms();
 
     if (rc > 0) {
         if (s->pfd[0].revents & POLLIN) {
             do_accept(s);
-            accepted = 1;
         }
         for (k = 1; k < nw_pos; k++) {
             conn *c = &s->c[conn_of[k - 1]];
@@ -796,7 +903,16 @@ int e9p_tcp_run_once(e9p_tcp_server *s, int timeout_ms)
             if (!re || c->fd != s->pfd[k].fd)
                 continue;
             if (re & POLLOUT) {
-                int f = conn_flush(s, c, now);
+                int f;
+                /* poll() may have slept past the send deadline: judge with a
+                 * fresh clock BEFORE writing, or late progress would erase
+                 * the evidence of the delay. */
+                if (deadline_hit(s, c, now_ms()) == DL_SEND) {
+                    deadline_count(s, DL_SEND);
+                    conn_close(s, c, deadline_name(DL_SEND));
+                    continue;
+                }
+                f = conn_flush(s, c);
                 if (f < 0) {
                     conn_close(s, c, "send error");
                     continue;
@@ -810,19 +926,14 @@ int e9p_tcp_run_once(e9p_tcp_server *s, int timeout_ms)
                     conn_close(s, c, c->close_why ? c->close_why : "closed");
             }
         }
-        /* Waiters whose peer hung up while queued. Walk backwards so that
-         * removal does not disturb the indexes still to be visited. */
-        for (k = accepted ? nw_pos : n; k-- > nw_pos;) {
-            unsigned wi = k - nw_pos;
-            if (wi < s->n_w && s->w[wi].fd == s->pfd[k].fd &&
-                (s->pfd[k].revents & (POLLRDHUP | POLLHUP | POLLERR)))
-                waiter_drop(s, wi, "peer left while waiting", 0);
-        }
+        /* Waiters whose peer hung up while queued. Probe each one: the
+         * poll results are positional and do_accept() changed the queue. */
+        waiters_drop_dead(s);
     }
 
     /* Timers. */
-    expire_deadlines(s, now);
-    admit_waiting(s, now);
+    expire_deadlines(s);
+    admit_waiting(s, now_ms());
     return s->stop ? -1 : 0;
 }
 
