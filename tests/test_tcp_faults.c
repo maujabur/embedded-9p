@@ -1252,7 +1252,7 @@ static void test_version_log_has_both_msizes(void)
     CHECK(rpc(srv, a, mk(g_tx, 100, 0xffff, "ws", 8192u, "9P2000")) == 101);
     rewind(f);
     while (fgets(line, sizeof line, f))
-        if (strstr(line, "Tversion msize=8192 -> Rversion msize=4096"))
+        if ((strstr)(line, "Tversion msize=8192 -> Rversion msize=4096"))
             found++;
     CHECK(found == 1);
     close(a);
