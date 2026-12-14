@@ -438,6 +438,11 @@ static void test_bad_framing_and_timeouts(void)
     e9p_tcp_destroy(e.srv);
 }
 
+static void tweak_fids32(e9p_tcp_config *c)
+{
+    c->max_fids = 32; /* reduced profile */
+}
+
 static void test_fid_exhaustion(void)
 {
     env e;
@@ -445,7 +450,7 @@ static void test_fid_exhaustion(void)
     uint32_t i, ok = 0;
     size_t n;
     e9p_tcp_stats st;
-    env_open(&e, NULL);
+    env_open(&e, tweak_fids32);
     fd = dial(&e);
     CHECK(handshake(&e, fd, 8192) == 0); /* uses fid 1 */
     for (i = 0; i < 40; i++) {
@@ -464,6 +469,61 @@ static void test_fid_exhaustion(void)
     CHECK(rpc(&e, fd, n) == 121);
     n = mk(tx, 110, 4, "wwh", 1u, 999u, 0);
     CHECK(rpc(&e, fd, n) == 111);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Default configuration: 64 fids. */
+static void test_default_fids(void)
+{
+    env e;
+    int fd;
+    uint32_t i, ok = 0;
+    size_t n;
+    env_open(&e, NULL);
+    CHECK(e.cfg.max_fids == 64);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    for (i = 0; i < 80; i++) {
+        n = mk(tx, 110, 2, "wwh", 1u, 100u + i, 0);
+        if (rpc(&e, fd, n) != 111)
+            break;
+        ok++;
+    }
+    CHECK(ok == 63);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Tstat over the wire reports the provider's length (offset 42 in Rstat). */
+static void test_stat_length(void)
+{
+    env e;
+    int fd;
+    size_t n;
+    static const struct { const char *name; uint32_t len; } want[] = {
+        {"version", 20}, {"status", 62}, {"pattern", 1048576}, {"sink", 0},
+    };
+    unsigned i;
+    env_open(&e, NULL);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    for (i = 0; i < sizeof want / sizeof want[0]; i++) {
+        n = mk(tx, 110, 2, "wwhs", 1u, 20u + i, 1, want[i].name);
+        CHECK(rpc(&e, fd, n) == 111);
+        n = mk(tx, 124, 3, "w", 20u + i);
+        CHECK(rpc(&e, fd, n) == 125);
+        CHECK(rd32(rx + 42) == want[i].len && rd32(rx + 46) == 0);
+    }
+    /* scratch follows what was written and truncated */
+    n = mk(tx, 110, 2, "wwhs", 1u, 30u, 1, "scratch");
+    CHECK(rpc(&e, fd, n) == 111);
+    n = mk(tx, 112, 3, "wb", 30u, 1);
+    CHECK(rpc(&e, fd, n) == 113);
+    n = mk(tx, 118, 4, "wqD", 30u, (uint64_t)0, "hello\n", 6u);
+    CHECK(rpc(&e, fd, n) == 119);
+    n = mk(tx, 124, 5, "w", 30u);
+    CHECK(rpc(&e, fd, n) == 125 && rd32(rx + 42) == 6);
     close(fd);
     e9p_tcp_destroy(e.srv);
 }
@@ -664,6 +724,8 @@ int main(void)
     test_disconnect_and_recovery();
     test_bad_framing_and_timeouts();
     test_fid_exhaustion();
+    test_default_fids();
+    test_stat_length();
     test_admission_reject_new();
     test_admission_hook_evicts_idle();
     test_concurrent_clients();

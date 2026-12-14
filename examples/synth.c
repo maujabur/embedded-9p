@@ -165,6 +165,28 @@ static void p_clunk(void *ctx, const e9p_node *n)
     s->clunks++;
 }
 
+/* Reported lengths. Rules (docs/semantics.md, "Resource kinds and length"):
+ * finite content reports its exact size; instantaneous state reports its
+ * FIXED width (led, button and status are formatted to constant widths), so
+ * stat and read agree at every moment; nodes nobody can read report 0. */
+static uint64_t p_length(void *ctx, const e9p_node *n)
+{
+    synth *s = ctx;
+    switch (n->app_id) {
+    case SYNTH_VERSION: return sizeof version_text - 1;
+    case SYNTH_STATUS: {
+        char tmp[96];
+        return status_text(s, tmp, sizeof tmp);
+    }
+    case SYNTH_LED:
+    case SYNTH_BUTTON: return 2;
+    case SYNTH_SCRATCH: return s->scratch_len;
+    case SYNTH_PATTERN: return SYNTH_PATTERN_LEN;
+    case SYNTH_INSIDE: return 7;
+    default: return 0;
+    }
+}
+
 /* Linux sends open(O_TRUNC) and truncate(2) as a Twstat with a length. Only
  * scratch holds data; for the other writable nodes length 0 means "start
  * from nothing", which is already true of a command or a sink. */
@@ -185,7 +207,7 @@ static int32_t p_truncate(void *ctx, const e9p_node *n, uint64_t length)
 
 const e9p_provider synth_provider = {
     nodes, (uint16_t)(sizeof nodes / sizeof nodes[0]), "e9p",
-    p_read, p_write, p_open, p_clunk, p_truncate,
+    p_read, p_write, p_open, p_clunk, p_truncate, p_length,
 };
 
 void synth_init(synth *s)

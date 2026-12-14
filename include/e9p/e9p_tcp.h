@@ -90,7 +90,8 @@ typedef struct e9p_tcp_stats {
     unsigned peak_fids;     /* highest fid count seen on any session      */
 } e9p_tcp_stats;
 
-/* Fill with safe defaults: 127.0.0.1:5640, msize 8192, 32 fids, 1 connection,
+/* Fill with safe defaults: 127.0.0.1:5640, msize 8192, 64 fids (32 is the
+ * reduced profile), 1 connection,
  * 1 waiting, 3 s grace, 5 s frame timeout, 10 s send timeout, keepalive
  * 30/5/3. The caller sets `provider`. */
 void e9p_tcp_config_default(e9p_tcp_config *cfg);

@@ -119,7 +119,7 @@ void e9p_tcp_config_default(e9p_tcp_config *cfg)
     cfg->bind_addr = "127.0.0.1";
     cfg->port = 5640;
     cfg->msize_max = 8192;
-    cfg->max_fids = 32;
+    cfg->max_fids = 64;
     cfg->max_conns = 1;
     cfg->max_waiting = 1;
     cfg->grace_ms = 3000;

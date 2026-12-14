@@ -4,13 +4,13 @@
  * transport tests. Everything is simulated: "led" is a variable, not a pin.
  *
  *   /
- *   |-- version     0444  constant text
- *   |-- status      0444  fixed-width text, declared length 0
+ *   |-- version     0444  constant text                    (finite content)
+ *   |-- status      0444  fixed-width text                 (instant state)
  *   |-- gpio/
- *   |   |-- led     0666  "0\n" / "1\n"
- *   |   `-- button  0444  "0\n" / "1\n"
- *   |-- scratch     0666  16 KiB read/write buffer; O_TRUNC empties it
- *   |-- pattern     0444  1 MiB of deterministic bytes, declared length 0
+ *   |   |-- led     0666  "0\n" / "1\n"                    (instant state)
+ *   |   `-- button  0444  "0\n" / "1\n"; SIGUSR1 toggles it (instant state)
+ *   |-- scratch     0666  16 KiB read/write buffer         (finite, mutable)
+ *   |-- pattern     0444  1 MiB of deterministic bytes     (finite content)
  *   |-- sink        0222  write-only, discards data
  *   |-- secret      0600  no client may open it (permission test)
  *   `-- private/    0700  not searchable by clients
@@ -18,6 +18,8 @@
  */
 #ifndef E9P_SYNTH_H
 #define E9P_SYNTH_H
+
+#include <signal.h>
 
 #include "e9p/e9p.h"
 #include "e9p/e9p_tcp.h"
@@ -33,7 +35,8 @@ enum synth_id {
 
 typedef struct synth {
     e9p_tcp_server *srv; /* optional; status shows connection counts */
-    unsigned led, button;
+    unsigned led;
+    volatile sig_atomic_t button; /* toggled by SIGUSR1 in the server */
     uint8_t scratch[SYNTH_SCRATCH_MAX];
     uint32_t scratch_len;
     uint64_t opens, clunks, reads, writes, sink_bytes;

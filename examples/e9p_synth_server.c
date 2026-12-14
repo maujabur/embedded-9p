@@ -10,6 +10,15 @@
 #include "synth.h"
 
 static e9p_tcp_server *g_srv;
+static synth *g_synth;
+
+/* SIGUSR1 plays the part of a hardware event: it flips the "button". */
+static void on_usr1(int sig)
+{
+    (void)sig;
+    if (g_synth)
+        g_synth->button = !g_synth->button;
+}
 
 static void on_signal(int sig)
 {
@@ -25,11 +34,12 @@ static void usage(const char *a0)
             "  --bind ADDR        IPv4 address (default 127.0.0.1)\n"
             "  --port N           TCP port (default 5640)\n"
             "  --msize N          max frame size, >= 4096 (default 8192)\n"
-            "  --fids N           fids per connection (default 32)\n"
+            "  --fids N           fids per connection (default 64; 32 = reduced profile)\n"
             "  --conns N          simultaneous connections (default 1)\n"
             "  --waiting N        connections held while full (default 1)\n"
             "  --grace-ms N       how long a waiting connection is held (3000)\n"
             "  --keepalive I,N,C  idle s, interval s, count (default 30,5,3; 0 off)\n"
+            "  --no-length        provider without the length callback (old behaviour)\n"
             "  -v                 log every request and reply type\n",
             a0);
 }
@@ -37,13 +47,15 @@ static void usage(const char *a0)
 int main(int argc, char **argv)
 {
     static synth sy;
+    static e9p_provider prov;
     e9p_tcp_config cfg;
     e9p_tcp_stats st;
     struct sigaction sa;
     int i, err = 0;
 
     e9p_tcp_config_default(&cfg);
-    cfg.provider = &synth_provider;
+    prov = synth_provider;
+    cfg.provider = &prov;
     cfg.provider_ctx = &sy;
     cfg.log = stderr;
     for (i = 1; i < argc; i++) {
@@ -80,6 +92,8 @@ int main(int argc, char **argv)
             cfg.keepalive_intvl_s = y;
             cfg.keepalive_cnt = z;
             i++;
+        } else if (!strcmp(a, "--no-length")) {
+            prov.length = NULL;
         } else if (!strcmp(a, "-v")) {
             cfg.log_level = 1;
         } else {
@@ -94,10 +108,13 @@ int main(int argc, char **argv)
         return 1;
     }
     sy.srv = g_srv;
+    g_synth = &sy;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
     fprintf(stderr,
             "listening on %s:%u msize=%u fids=%u conns=%u waiting=%u grace=%ums\n",
             cfg.bind_addr, (unsigned)e9p_tcp_port(g_srv),
