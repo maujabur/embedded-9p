@@ -8,3 +8,7 @@ As of 2026-12-14. Maintainer: 005.
 - M002 NOT accepted. Active dispatch: [M002-D narrow closure](missions/20261214-1954_005_M002D-closure.md), Primo 002 sole implementation agent. No overall architecture rework.
 - Linux validation remains BLOCKED, notwithstanding previous conditional approval; requires focused independent closure review and 005 release plus 00i's explicit approval for exact revised privileged scope. Primo 003 / ESP-IDF on hold; B02 runtime stack/memory pending.
 - No production, untrusted network, or hardware approval.
+
+## M002-D delivery update
+
+Implementation 0898b961563e93962c4655b85c6d1633a0382129; report e62605902317b77b23d194eb967387f03cffa976. 005 verified four successful CI jobs at exact implementation SHA, run 49367918907. Active dispatch supersedes M002-D: [M002-D-R focused acceptance review](missions/20261214_M002D-review.md), Codex CLI. M002 acceptance and Linux bench release remain pending; no privileged or hardware authorization. INFRA-001 is separate; no bench migration yet.
