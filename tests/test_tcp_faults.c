@@ -1011,6 +1011,114 @@ static void test_r4_send_deadline_boundary(void)
     CHECK(send_case(1000) == 0); /* late progress must not erase the delay */
 }
 
+/* M002-D R4: setup AND send deadlines both active while an Rversion is
+ * pending. No byte may be written once EITHER has expired, whichever the
+ * sweep would pick first; counted once. */
+static int rversion_case(uint32_t setup_ms, uint32_t send_ms, uint64_t advance,
+                         unsigned *timeouts, unsigned *setup_timeouts,
+                         unsigned *active)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, got = 0;
+    uint8_t b[64];
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.setup_timeout_ms = setup_ms;
+    cfg.send_timeout_ms = send_ms;
+    g_fake = 1;
+    g_clock = 8000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    pump(srv, 3); /* accept the connection first */
+    g_send_eagain = 1; /* the Rversion is left pending */
+    send(a, g_tx, mk(g_tx, 100, 0xffff, "ws", 4096u, "9P2000"), MSG_NOSIGNAL);
+    usleep(2000);
+    e9p_tcp_run_once(srv, 0);
+    e9p_tcp_stats_get(srv, &st);
+    CHECK(st.partial_sends == 1 && st.timeouts == 0);
+    g_poll_advance = advance;
+    e9p_tcp_run_once(srv, 0);
+    g_poll_advance = 0;
+    e9p_tcp_stats_get(srv, &st);
+    {
+        struct pollfd p = {a, POLLIN, 0};
+        ssize_t k;
+        if (poll(&p, 1, 50) > 0 && (k = recv(a, b, sizeof b, 0)) > 0)
+            got = (int)k;
+    }
+    *timeouts = (unsigned)st.timeouts;
+    *setup_timeouts = (unsigned)st.setup_timeouts;
+    *active = st.active;
+    close(a);
+    e9p_tcp_destroy(srv);
+    return got;
+}
+
+static void test_r4_simultaneous_deadlines(void)
+{
+    unsigned t, st_, act;
+    /* setup off, send 100: expired by 500 -> nothing sent */
+    CHECK(rversion_case(0, 100, 500, &t, &st_, &act) == 0);
+    CHECK(t == 1 && st_ == 0 && act == 0);
+    /* both active, nothing expired yet (99 < 100 < 500): delivered */
+    CHECK(rversion_case(500, 100, 99, &t, &st_, &act) == 19);
+    CHECK(t == 0 && act == 1);
+    /* both expired (500 >= 100 and >= 500): NO bytes, one timeout */
+    CHECK(rversion_case(500, 100, 500, &t, &st_, &act) == 0);
+    CHECK(t == 1 && st_ == 1 && act == 0);
+    /* equal deadlines: no bytes, one timeout */
+    CHECK(rversion_case(500, 500, 500, &t, &st_, &act) == 0);
+    CHECK(t == 1 && act == 0);
+    /* only the send deadline expired while setup still has room */
+    CHECK(rversion_case(5000, 100, 100, &t, &st_, &act) == 0);
+    CHECK(t == 1 && st_ == 0 && act == 0);
+    /* only the setup deadline expired while the send budget has room */
+    CHECK(rversion_case(100, 5000, 100, &t, &st_, &act) == 0);
+    CHECK(t == 1 && st_ == 1 && act == 0);
+}
+
+/* Control: an ESTABLISHED connection has no setup window; its pending reply is
+ * still bounded by the send deadline alone and delivered when on time. */
+static void test_r4_established_control(void)
+{
+    e9p_tcp_config cfg;
+    e9p_tcp_server *srv;
+    e9p_tcp_stats st;
+    int err, a, got = 0;
+    uint8_t b[64];
+
+    synth_init(&sy);
+    reset_hooks();
+    cfg_clock(&cfg);
+    cfg.setup_timeout_ms = 500;
+    cfg.send_timeout_ms = 100;
+    g_fake = 1;
+    g_clock = 9000000;
+    srv = e9p_tcp_create(&cfg, &err);
+    a = dial(srv);
+    CHECK(do_version(srv, a) == 101 && do_attach(srv, a) == 105);
+    g_clock += 10000; /* far beyond the (now disarmed) setup window */
+    g_send_eagain = 1;
+    send(a, g_tx, mk(g_tx, 124, 7, "w", 1u), MSG_NOSIGNAL);
+    usleep(2000);
+    e9p_tcp_run_once(srv, 0);
+    g_poll_advance = 99;
+    e9p_tcp_run_once(srv, 0);
+    g_poll_advance = 0;
+    e9p_tcp_stats_get(srv, &st);
+    {
+        struct pollfd p = {a, POLLIN, 0};
+        got = poll(&p, 1, 50) > 0 && recv(a, b, sizeof b, 0) > 4;
+    }
+    CHECK(got && st.timeouts == 0 && st.active == 1);
+    close(a);
+    e9p_tcp_destroy(srv);
+}
+
 /* R4 second half: a slow provider callback must not eat the send budget. */
 static void test_r4_send_progress_dated_after_callback(void)
 {
@@ -1274,6 +1382,8 @@ int main(void)
     test_grace_vs_free_slot_priority();
     test_r4_send_deadline_boundary();
     test_r4_send_progress_dated_after_callback();
+    test_r4_simultaneous_deadlines();
+    test_r4_established_control();
     test_c02_final_predispatch_check();
     test_malformed_tversion_does_not_renegotiate();
     test_accept_error_pause();

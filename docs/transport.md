@@ -267,8 +267,11 @@ Tolerance, stated exactly:
   command accepted just before its deadline is still executed at full speed.
   Accepted is not confirmed physical execution.
 
-**Send deadline.** `send_timeout_ms` is judged with a fresh clock immediately
-before a `POLLOUT` write, so a `poll()` that slept past the deadline cannot be
+**Send deadline.** Before a `POLLOUT` write the connection is judged ONCE with a
+fresh clock against every applicable deadline (setup window, frame, send): if
+any has expired nothing is written, and the chosen reason (setup first, then
+frame, then send) is counted once. `send_timeout_ms` itself is judged
+immediately before that write, so a `poll()` that slept past the deadline cannot be
 rescued by late progress, and progress is dated when bytes are actually sent
 (and a queued reply when it was queued, after the provider callback), so a slow
 callback does not use up the send budget. The boundary is `>=`: a reply still

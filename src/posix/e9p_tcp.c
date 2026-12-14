@@ -904,13 +904,18 @@ int e9p_tcp_run_once(e9p_tcp_server *s, int timeout_ms)
                 continue;
             if (re & POLLOUT) {
                 int f;
-                /* poll() may have slept past the send deadline: judge with a
-                 * fresh clock BEFORE writing, or late progress would erase
-                 * the evidence of the delay. */
-                if (deadline_hit(s, c, now_ms()) == DL_SEND) {
-                    deadline_count(s, DL_SEND);
-                    conn_close(s, c, deadline_name(DL_SEND));
-                    continue;
+                /* poll() may have slept past a deadline: judge with a fresh
+                 * clock BEFORE writing, or late progress would erase the
+                 * evidence of the delay. */
+                {
+                    /* ANY applicable deadline (setup, frame or send) stops
+                     * the write; the reason is chosen and counted once. */
+                    int dl = deadline_hit(s, c, now_ms());
+                    if (dl != DL_NONE) {
+                        deadline_count(s, dl);
+                        conn_close(s, c, deadline_name(dl));
+                        continue;
+                    }
                 }
                 f = conn_flush(s, c);
                 if (f < 0) {
