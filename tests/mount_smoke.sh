@@ -11,7 +11,11 @@
 #   tests/mount_smoke.sh [-o EXTRA_MOUNT_OPTS] [-p functional|recovery]
 #
 # Phases: "functional" (default) is the ordinary test list; "recovery" kills,
-# stops and restarts the server under a live mount and times what happens.
+# stops and restarts the server under a live mount and times what happens;
+# "length" checks reported sizes against append, truncate, tail, tail -f, cp.
+# Add --no-length to SERVER_ARGS to run the same phase against a provider
+# without the length callback (the pre-P1 behaviour); results are then only
+# recorded, not judged.
 #
 # Environment: PORT (default 5640), MNT (default /mnt/e9p), OUT (log dir).
 # Exit status: 0 only if every check passed.
@@ -27,8 +31,9 @@ PHASE=functional
 MSIZE=${MSIZE:-8192}
 SERVER_ARGS=${SERVER_ARGS:-"--conns 4 --waiting 1 --grace-ms 3000"}
 while getopts "o:p:" o; do case $o in o) EXTRA=",$OPTARG";; p) PHASE=$OPTARG;; *) exit 2;; esac; done
-case $PHASE in functional|recovery) ;; *) echo "bad phase"; exit 2;; esac
+case $PHASE in functional|recovery|length) ;; *) echo "bad phase"; exit 2;; esac
 
+LEN_ON=1; case "$SERVER_ARGS" in *--no-length*) LEN_ON=0;; esac
 MOUNT_OPTS="trans=tcp,port=$PORT,version=9p2000,cache=none,msize=$MSIZE$EXTRA"
 pass=0; fail=0; SPID=""
 mkdir -p "$OUT"; : > "$OUT/results.txt"
@@ -105,7 +110,7 @@ check "stat file" stat "$MNT/version"
 stat "$MNT/version" "$MNT/status" "$MNT/gpio" >> "$OUT/results.txt" 2>&1
 eq "stat type of dir" "$(stat -c %F "$MNT/gpio")" "directory"
 eq "stat perms version" "$(stat -c %a "$MNT/version")" "444"
-eq "stat size of synthetic file (declared)" "$(stat -c %s "$MNT/version")" "0"
+eq "stat size of version" "$(stat -c %s "$MNT/version")" "$([ $LEN_ON = 1 ] && echo 20 || echo 0)"
 
 say "INFO  status after ls/stat: $(cat "$MNT/status")"
 say "== cat (declared length 0)"
@@ -256,6 +261,83 @@ n=0; for i in $(seq 20); do do_mount 2>/dev/null && [ "$(cat "$MNT/version")" = 
 eq "20 mount/read/umount cycles" "$n" "20"
 
 fi
+if [ "$PHASE" = length ]; then
+# With LEN_ON=0 (no length callback) nothing is judged: results are recorded.
+jeq() { if [ $LEN_ON = 1 ]; then eq "$@"; else say "INFO  [no-length] $1: got '$2' (would want '$3')"; fi; }
+say "== reported sizes"
+jeq "stat size version" "$(stat -c %s "$MNT/version")" 20
+jeq "stat size status"  "$(stat -c %s "$MNT/status")" 62
+jeq "stat size pattern" "$(stat -c %s "$MNT/pattern")" 1048576
+jeq "stat size led"     "$(stat -c %s "$MNT/gpio/led")" 2
+jeq "stat size sink"    "$(stat -c %s "$MNT/sink")" 0
+jeq "stat size of a directory" "$(stat -c %s "$MNT/gpio")" 0
+jeq "ls -l shows the size of version" "$(ls -l "$MNT/version" | awk '{print $5}')" 20
+exp=$(python3 -c '
+import sys
+sys.stdout.buffer.write(bytes(((o*31) ^ (o>>8) ^ (o>>16)) & 0xff for o in range(1<<20)))' | md5sum | cut -d' ' -f1)
+eq "cat pattern md5 with real size" "$(cat "$MNT/pattern" | md5sum | cut -d' ' -f1)" "$exp"
+eq "cat version with real size" "$(cat "$MNT/version")" "embedded-9p synth 0"
+eq "wc -c version" "$(wc -c < "$MNT/version")" 20
+eq "head -c 5 version" "$(head -c 5 "$MNT/version")" "embed"
+
+say "== copy tools"
+cp "$MNT/pattern" "$OUT/cp.pattern" && eq "cp pattern md5" "$(md5sum < "$OUT/cp.pattern" | cut -d' ' -f1)" "$exp" || bad "cp pattern"
+cp "$MNT/version" "$OUT/cp.version" && eq "cp version" "$(cat "$OUT/cp.version")" "embedded-9p synth 0" || bad "cp version"
+cp "$MNT/status" "$OUT/cp.status" && eq "cp status is 62 bytes" "$(wc -c < "$OUT/cp.status")" 62 || bad "cp status"
+dd if="$MNT/pattern" of="$OUT/dd.pattern" bs=4096 2>/dev/null; eq "dd pattern md5" "$(md5sum < "$OUT/dd.pattern" | cut -d' ' -f1)" "$exp"
+r=$(python3 -c "
+import mmap,os
+fd=os.open('$MNT/version',os.O_RDONLY); m=mmap.mmap(fd,0,prot=mmap.PROT_READ); print(m[:5])" 2>&1 | tail -1)
+say "INFO  mmap of a file (cache=none): $r"
+
+say "== finite mutable content: scratch"
+printf 'hi\n' > "$MNT/scratch"
+jeq "size after write" "$(stat -c %s "$MNT/scratch")" 3
+echo more >> "$MNT/scratch"
+say "INFO  after one append: $(tr '\n' '|' < "$MNT/scratch") (size $(stat -c %s "$MNT/scratch"))"
+jeq "append lands at the end" "$(tr '\n' '|' < "$MNT/scratch")" "hi|more|"
+for i in 1 2 3 4 5 6 7 8 9 10; do echo "line$i" >> "$MNT/scratch"; done
+jeq "11 appends give 12 lines" "$(wc -l < "$MNT/scratch")" 12
+jeq "size follows appends" "$(stat -c %s "$MNT/scratch")" "$(wc -c < "$MNT/scratch")"
+: > "$MNT/scratch"
+jeq "size after ': >'" "$(stat -c %s "$MNT/scratch")" 0
+echo abcdef > "$MNT/scratch"
+truncate -s 3 "$MNT/scratch" 2>/dev/null
+say "INFO  truncate -s 3 of 'abcdef': content '$(tr '\n\0' '|~' < "$MNT/scratch")' size $(stat -c %s "$MNT/scratch")"
+jeq "truncate shrinks" "$(stat -c %s "$MNT/scratch")" 3
+truncate -s 6 "$MNT/scratch" 2>/dev/null
+jeq "truncate extends (zero filled)" "$(head -c 6 "$MNT/scratch" | od -An -tx1 | tr -d ' \n')" "616263000000"
+printf 'a\nb\nc\nd\n' > "$MNT/scratch"
+jeq "tail -n 2" "$(tail -n 2 "$MNT/scratch" | tr '\n' '|')" "c|d|"
+jeq "tail -c 4" "$(tail -c 4 "$MNT/scratch" | tr '\n' '|')" "c|d|"
+jeq "tail -n +3" "$(tail -n +3 "$MNT/scratch" | tr '\n' '|')" "c|d|"
+
+say "== tail -f on growing content (scratch, appended through the mount)"
+printf 'start\n' > "$MNT/scratch"
+timeout 7 tail -f "$MNT/scratch" > "$OUT/tailf.scratch" 2>&1 &
+tp=$!
+sleep 1.5
+for i in 1 2 3 4 5; do echo "add$i" >> "$MNT/scratch"; sleep 0.6; done
+wait "$tp" 2>/dev/null
+say "INFO  tail -f scratch output: $(tr '\n' '|' < "$OUT/tailf.scratch")"
+jeq "tail -f shows start + 5 appends once each" "$(tr '\n' ' ' < "$OUT/tailf.scratch")" "start add1 add2 add3 add4 add5 "
+
+say "== tail -f on instantaneous state (same width, changes)"
+before=$(cat "$MNT/gpio/button")
+timeout 7 tail -f "$MNT/gpio/button" > "$OUT/tailf.button" 2>&1 &
+tp=$!
+sleep 1.5; kill -USR1 "$SPID"; sleep 1.5; kill -USR1 "$SPID"; sleep 1.5; kill -USR1 "$SPID"
+wait "$tp" 2>/dev/null
+say "INFO  button before: $before, after 3 toggles: $(cat "$MNT/gpio/button")"
+say "INFO  tail -f button output: $(tr '\n' '|' < "$OUT/tailf.button")  (the file changed three times)"
+eq "cat sees each state change at once (cache=none)" "$(cat "$MNT/gpio/button")" "$([ "$before" = 0 ] && echo 1 || echo 0)"
+timeout 5 tail -f "$MNT/status" > "$OUT/tailf.status" 2>&1
+say "INFO  tail -f status (5 s): $(tr '\n' '|' < "$OUT/tailf.status")"
+timeout 4 tail -f "$MNT/version" > "$OUT/tailf.version" 2>&1
+say "INFO  tail -f version (4 s): $(tr '\n' '|' < "$OUT/tailf.version")"
+say "INFO  final status: $(cat "$MNT/status")"
+fi
+
 if [ "$PHASE" = recovery ]; then
 say "== disconnect and recovery"
 grep -q " $MNT 9p " /proc/mounts && do_umount
@@ -318,7 +400,7 @@ do_mount; require_mounted; exec 9< "$MNT/scratch"; exec 8< "$MNT/version"
 sudo umount -f -l "$MNT"; exec 9<&- 8<&-
 sleep 1
 say "INFO  server log tail: $(tail -n 3 "$OUT/server.log" | tr '\n' '|')"
-eq "server closed the abandoned connection (last event)" "$(grep -E '^(admit|close) ' "$OUT/server.log" | tail -n 1 | cut -c1-5)" "close"
+eq "server closed the abandoned connection (last event)" "$(sed -E 's/^\[[0-9.]+\] //' "$OUT/server.log" | grep -E '^(admit|close) ' | tail -n 1 | cut -c1-5)" "close"
 
 say "-- E. orderly shutdown (SIGTERM) with an open fid"
 do_mount; require_mounted; exec 9< "$MNT/scratch"
