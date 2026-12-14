@@ -1,109 +1,180 @@
 # SPDX-License-Identifier: MIT
 # shellcheck shell=bash
 #
-# Oracle for negative tests (audit C10). Source this file; it needs the
-# caller to define say(), ok() and bad() and, optionally:
+# Oracle for negative tests (audit C10, M002-R finding R2). Source it; the
+# caller defines say(), ok() and bad() and sets:
 #   PROBE          path to the errno_probe binary (required)
 #   PROBE_PREFIX   e.g. "sudo" to run the probe as root
-#   PROBE_TIMEOUT  seconds (default 30)
-#   LOG            server log (started with -v) for Rerror/admit evidence
-#   ALIVE          name of a function that returns 0 while the mount works
-#   STATE_CMD      a command line printing the state that must not change
+#   PROBE_TIMEOUT  seconds for the probe (default 30); BOUND for each read (15)
+#   LOG            server -v log; REQUIRED whenever a Rerror is demanded
+#   ALIVE          name of a function returning 0 while the session works
+#   STATE_PATHS    files whose size+sha256 must be READABLE before and after
+#                  and equal (space separated; no spaces inside names)
+#   ABSENT_PATHS   paths that must not exist afterwards (failed create/mkdir)
 #
-# expect_errno DESC WANT_ERRNO WANT_RERROR PROBE_ARG...
-#   Passes only if ALL hold:
-#     1. the probe finished (no timeout, no crash, no usage error);
-#     2. it reported an errno equal to WANT_ERRNO. Transport or local
-#        failures (ECONNRESET, ENOTCONN, ESTALE, ETIMEDOUT, ...) never pass
-#        unless the test asked for exactly that errno;
-#     3. when LOG and WANT_RERROR (not "-") are given, the server logged an
-#        Rerror with exactly that text during the call: the refusal came from
-#        the SERVER, not from the kernel or a dead connection. ("-" skips this
-#        check where the kernel may legitimately refuse first.);
-#     4. the server saw no new admit/close (same connection, no reconnect);
-#     5. ALIVE (if set) still passes: the session survived;
-#     6. STATE_CMD (if set) printed the same text before and after.
-log_count()  { [ -n "${LOG:-}" ] && [ -r "$LOG" ] && wc -l < "$LOG" || echo 0; }
-log_events() { [ -n "${LOG:-}" ] && [ -r "$LOG" ] &&
-               grep -cE '^\[[0-9.]+\] (admit|close) ' "$LOG" || echo 0; }
+# expect_errno DESC STAGE ERRNO RERROR PROBE_ARG...
+# observe_errno DESC RERROR PROBE_ARG...
+#   RERROR is "T<type>:<text>" (for example "118:Invalid argument"), or "-"
+#   to say that the kernel may legitimately refuse before asking the server.
+#   Anything else needs LOG: a missing or unreadable log is a FAILURE, never a
+#   skipped check.
+#
+# expect_errno passes only if ALL hold:
+#   1. before: ALIVE passes and every STATE_PATH can be snapshotted;
+#   2. the probe ended by itself: no timeout (it is killed with -k), no
+#      abnormal status (rc >= 128, e.g. a crash), and printed exactly ONE
+#      line, a well-formed "RESULT v1 ..." whose status, exit code, stage and
+#      errno agree with each other and with what the test asked for. Success,
+#      a short write, a disconnect-class errno (unless asked for), a usage
+#      error or a different stage are failures;
+#   3. RERROR (when not "-"): the server logged Rerror "<text>" for a T<type>
+#      request INSIDE the probe's own window: lines written after the probe
+#      started and before it returned (not by the surrounding reads);
+#   4. after: every snapshot succeeds and equals the "before" one (size and
+#      digest, both read successfully), ABSENT_PATHS are absent, ALIVE passes;
+#   5. the server logged no admit/close from before the probe until after the
+#      last check above: same connection throughout.
+# observe_errno is the same except that stage and errno are free (status must
+# still be err, rc 1, errno not disconnect-class): used where the kernel's
+# mapping is not known in advance and must be recorded, not presumed.
 
-expect_errno() {
-  local d=$1 want=$2 text=$3 n0 ev0 st0 st1 out rc line errno
-  shift 3
-  n0=$(log_count); ev0=$(log_events)
-  [ -n "${STATE_CMD:-}" ] && st0=$(eval "$STATE_CMD" 2>&1)
-  out=$(timeout "${PROBE_TIMEOUT:-30}" ${PROBE_PREFIX:-} "$PROBE" "$@" 2>&1); rc=$?
+log_count()  { if [ -n "${LOG:-}" ] && [ -r "$LOG" ]; then wc -l < "$LOG"; else echo 0; fi; }
+log_events() { if [ -n "${LOG:-}" ] && [ -r "$LOG" ]; then
+                 grep -cE '^\[[0-9.]+\] (admit|close) ' "$LOG"; else echo 0; fi; }
+
+# Every read is time-bounded and killed if it ignores TERM.
+bounded() { timeout -k 2 "${BOUND:-15}" "$@"; }
+
+# "size=N sha=H" for one path; non-zero if ANY step failed.
+snapshot() {
+  local sz sum
+  sz=$(bounded stat -c %s -- "$1" 2>/dev/null) || return 1
+  sum=$(bounded sha256sum -- "$1" 2>/dev/null) || return 1
+  printf 'size=%s sha=%s' "$sz" "${sum%% *}"
+}
+
+# Fills ST_<n> for every path; returns 1 and sets ORACLE_WHY on failure.
+take_state() { # prefix
+  local i=0 p v
+  for p in ${STATE_PATHS:-}; do
+    v=$(snapshot "$p") || { ORACLE_WHY="cannot read state of $p"; return 1; }
+    eval "$1_$i=\$v"
+    i=$((i + 1))
+  done
+}
+
+is_disconnect_errno() {
+  case $1 in
+    ECONNRESET|ENOTCONN|EPIPE|ESTALE|ETIMEDOUT|EHOSTUNREACH|ENETDOWN|ENETUNREACH|ECONNABORTED|ECONNREFUSED|ESHUTDOWN) return 0;;
+  esac
+  return 1
+}
+
+# parse_probe OUTPUT RC -> R_STATUS R_STAGE R_ERRNO; ORACLE_WHY on rejection
+parse_probe() {
+  local out=$1 rc=$2 nlines re
+  R_STATUS=""; R_STAGE=""; R_ERRNO=""
   case $rc in
-    124|137) bad "$d" "TIMEOUT: a timeout is not a refusal"; return 1;;
+    124|137|143) ORACLE_WHY="TIMEOUT (rc=$rc): a timeout is not a refusal"; return 1;;
   esac
-  line=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -n 1)
-  if [ -z "$line" ]; then
-    bad "$d" "no RESULT line (rc=$rc): local failure, not a refusal: ${out//$'\n'/ | }"; return 1
+  if [ "$rc" -ge 128 ]; then
+    ORACLE_WHY="probe died abnormally (rc=$rc, signal $((rc - 128)))"; return 1
   fi
-  case $line in
-    "RESULT ok"*) bad "$d" "unexpectedly succeeded"; return 1;;
+  nlines=$(printf '%s\n' "$out" | grep -c '')
+  if [ "$nlines" != 1 ]; then
+    ORACLE_WHY="probe printed $nlines lines, not exactly one RESULT: ${out//$'\n'/ | }"; return 1
+  fi
+  re='^RESULT v1 status=(ok|err|short)( stage=[a-z]+)?( errno=E[A-Z0-9]+)?( wrote=[0-9]+ want=[0-9]+)?$'
+  if ! [[ $out =~ $re ]]; then
+    ORACLE_WHY="malformed RESULT line (usage error or local failure): $out"; return 1
+  fi
+  R_STATUS=${BASH_REMATCH[1]}
+  R_STAGE=${BASH_REMATCH[2]# stage=}
+  R_ERRNO=${BASH_REMATCH[3]# errno=}
+  case $R_STATUS:$rc in
+    ok:0|err:1|short:3) ;;
+    *) ORACLE_WHY="status=$R_STATUS disagrees with exit code $rc"; return 1;;
   esac
-  errno=$(printf '%s\n' "$line" | sed -n 's/.*errno=\([A-Z0-9]*\).*/\1/p')
-  case $errno in
-    ECONNRESET|ENOTCONN|EPIPE|ESTALE|ETIMEDOUT|EHOSTUNREACH|ENETDOWN|ENETUNREACH|ECONNABORTED|ECONNREFUSED|ESHUTDOWN)
-      if [ "$errno" != "$want" ]; then
-        bad "$d" "transport failure $errno (wanted $want)"; return 1
-      fi;;
+  case $R_STATUS in
+    ok)    ORACLE_WHY="the operation SUCCEEDED: nothing was refused"; return 1;;
+    short) ORACLE_WHY="short write ($out): not an errno refusal"; return 1;;
   esac
-  if [ "$errno" != "$want" ]; then
-    bad "$d" "got $errno, want $want ($line)"; return 1
-  fi
-  if [ "$text" != "-" ] && [ -n "${LOG:-}" ]; then
-    if ! tail -n +"$((n0 + 1))" "$LOG" | grep -qF "Rerror \"$text\""; then
-      bad "$d" "$errno as wanted, but the server logged no Rerror \"$text\" for this call"
-      return 1
-    fi
-  fi
-  if [ -n "${LOG:-}" ] && [ "$(log_events)" != "$ev0" ]; then
-    bad "$d" "connection changed during the call (admit/close in the server log)"; return 1
-  fi
-  if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
-    bad "$d" "refused as wanted ($errno) but the session is no longer functional"; return 1
-  fi
-  if [ -n "${STATE_CMD:-}" ]; then
-    st1=$(eval "$STATE_CMD" 2>&1)
-    if [ "$st0" != "$st1" ]; then
-      bad "$d" "state changed by a refused operation: '$st0' -> '$st1'"; return 1
-    fi
-  fi
-  ok "$d  (errno=$errno${text:+, server: $text})"
+  [ -n "$R_STAGE" ] && [ -n "$R_ERRNO" ] || { ORACLE_WHY="err without stage/errno: $out"; return 1; }
+  return 0
 }
 
-# observe_errno DESC WANT_RERROR PROBE_ARG...
-#   For operations whose Linux errno is not known in advance (the kernel maps
-#   the server's text through its own table). Records the REAL errno as an
-#   INFO line, and still requires: the probe finished, a RESULT line exists,
-#   the server logged Rerror WANT_RERROR for the call (when not "-"), the
-#   connection did not change and ALIVE still passes. Does not judge the errno.
-observe_errno() {
-  local d=$1 text=$2 n0 ev0 out rc line st0 st1
-  shift 2
-  n0=$(log_count); ev0=$(log_events)
-  [ -n "${STATE_CMD:-}" ] && st0=$(eval "$STATE_CMD" 2>&1)
-  out=$(timeout "${PROBE_TIMEOUT:-30}" ${PROBE_PREFIX:-} "$PROBE" "$@" 2>&1); rc=$?
-  case $rc in 124|137) bad "$d" "TIMEOUT"; return 1;; esac
-  line=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -n 1)
-  [ -n "$line" ] || { bad "$d" "no RESULT line (rc=$rc): ${out//$'\n'/ | }"; return 1; }
-  if [ "$text" != "-" ] && [ -n "${LOG:-}" ] &&
-     ! tail -n +"$((n0 + 1))" "$LOG" | grep -qF "Rerror \"$text\""; then
-    bad "$d" "observed '$line' but the server logged no Rerror \"$text\""; return 1
+# window evidence: rerror_in_window N0 N1 "T:text"
+rerror_in_window() {
+  local n0=$1 n1=$2 spec=$3 t text
+  [ "$spec" = "-" ] && return 0
+  if [ -z "${LOG:-}" ] || [ ! -r "$LOG" ]; then
+    ORACLE_WHY="server log required for Rerror evidence but not readable (LOG='${LOG:-}')"; return 1
   fi
-  if [ -n "${LOG:-}" ] && [ "$(log_events)" != "$ev0" ]; then
-    bad "$d" "connection changed during the call"; return 1
+  t=${spec%%:*}; text=${spec#*:}
+  case $t in ''|*[!0-9]*) ORACLE_WHY="bad RERROR spec '$spec' (want T:text)"; return 1;; esac
+  # (an empty window must stay empty: sed prints line n0+1 for a range "N,M"
+  # with M < N)
+  if [ "$n1" -le "$n0" ] || ! sed -n "$((n0 + 1)),${n1}p" "$LOG" | grep -qF " T$t -> Rerror \"$text\""; then
+    ORACLE_WHY="the server logged no 'T$t -> Rerror \"$text\"' during the probe"; return 1
   fi
+}
+
+# Shared body. $1 = expect|observe ; the rest is documented above.
+oracle_run() {
+  local mode=$1 d=$2 want_stage=$3 want_errno=$4 spec=$5 n0 n1 ev0 ev1 rc out i p v w
+  shift 5
+  ORACLE_WHY=""
+  ev0=$(log_events)
   if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
-    bad "$d" "session no longer functional after: $line"; return 1
+    bad "$d" "precondition: the session is not functional before the probe"; return 1
   fi
-  if [ -n "${STATE_CMD:-}" ]; then
-    st1=$(eval "$STATE_CMD" 2>&1)
-    if [ "$st0" != "$st1" ]; then
-      bad "$d" "state changed by a refused operation: '$st0' -> '$st1'"; return 1
+  take_state PRE || { bad "$d" "precondition: $ORACLE_WHY"; return 1; }
+  n0=$(log_count)
+  out=$(timeout -k 2 "${PROBE_TIMEOUT:-30}" ${PROBE_PREFIX:-} "$PROBE" "$@" 2>&1); rc=$?
+  n1=$(log_count)
+  parse_probe "$out" "$rc" || { bad "$d" "$ORACLE_WHY"; return 1; }
+  if is_disconnect_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
+    bad "$d" "transport failure $R_ERRNO at stage $R_STAGE"; return 1
+  fi
+  if [ "$mode" = expect ]; then
+    if [ "$R_STAGE" != "$want_stage" ]; then
+      bad "$d" "failed at stage '$R_STAGE', wanted '$want_stage' ($out)"; return 1
+    fi
+    if [ "$R_ERRNO" != "$want_errno" ]; then
+      bad "$d" "got $R_ERRNO, want $want_errno ($out)"; return 1
     fi
   fi
-  ok "$d  (OBSERVED, not judged: ${line#RESULT }${text:+; server: $text})"
+  if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
+    bad "$d" "refused as wanted ($R_ERRNO) but the session no longer works"; return 1
+  fi
+  take_state POST || { bad "$d" "after the refusal: $ORACLE_WHY"; return 1; }
+  i=0
+  for p in ${STATE_PATHS:-}; do
+    eval "v=\$PRE_$i; w=\$POST_$i"
+    if [ "$v" != "$w" ]; then
+      bad "$d" "state of $p changed by a refused operation: $v -> $w"; return 1
+    fi
+    i=$((i + 1))
+  done
+  for p in ${ABSENT_PATHS:-}; do
+    out=$(timeout -k 2 "${BOUND:-15}" ${PROBE_PREFIX:-} "$PROBE" stat "$p" 2>&1); rc=$?
+    if [ "$rc" != 1 ] || [ "$out" != "RESULT v1 status=err stage=stat errno=ENOENT" ]; then
+      bad "$d" "$p should not exist after the refusal (probe: rc=$rc $out)"; return 1
+    fi
+  done
+  # Judged LAST, after every read above: lines those reads wrote lie beyond
+  # n1 and must not be mistaken for the probe's own evidence.
+  rerror_in_window "$n0" "$n1" "$spec" || { bad "$d" "$ORACLE_WHY"; return 1; }
+  ev1=$(log_events)
+  if [ "$ev0" != "$ev1" ]; then
+    bad "$d" "connection changed (admit/close in the server log) between the first and last check"; return 1
+  fi
+  if [ "$mode" = expect ]; then
+    ok "$d  (stage=$R_STAGE errno=$R_ERRNO${spec:+, server: $spec})"
+  else
+    ok "$d  (OBSERVED, not judged: stage=$R_STAGE errno=$R_ERRNO${spec:+; server: $spec})"
+  fi
 }
+
+expect_errno()  { local d=$1 st=$2 en=$3 sp=$4; shift 4; oracle_run expect  "$d" "$st" "$en" "$sp" "$@"; }
+observe_errno() { local d=$1 sp=$2; shift 2;              oracle_run observe "$d" ""    ""    "$sp" "$@"; }

@@ -14,10 +14,14 @@
  *   errno_probe chmod   PATH OCTAL_MODE
  *   errno_probe truncate PATH LENGTH
  *
- * Output: exactly one line, "RESULT ok" or "RESULT stage=<syscall>
- * errno=<NAME>"; a short write adds "short=<n>". Exit status 0 on ok, 1 on an
- * errno, 2 on a usage error (no RESULT line: the caller must treat that as a
- * local failure, not as a refusal).
+ * Output: EXACTLY one line on stdout, nothing else:
+ *   RESULT v1 status=ok
+ *   RESULT v1 status=err stage=<syscall> errno=<NAME>
+ *   RESULT v1 status=short stage=<syscall> wrote=<n> want=<m>
+ * A short write is its own status; no errno is invented for it. Exit status:
+ * 0 ok, 1 err, 3 short, 2 usage error (no RESULT line: the caller must treat
+ * that as a local failure, not as a refusal). tests/lib_errno_oracle.sh checks
+ * that the status, the exit code and the line agree.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
@@ -50,10 +54,10 @@ static int fail(const char *stage, int e)
     size_t i;
     for (i = 0; i < sizeof names / sizeof names[0]; i++)
         if (names[i].e == e) {
-            printf("RESULT stage=%s errno=%s\n", stage, names[i].n);
+            printf("RESULT v1 status=err stage=%s errno=%s\n", stage, names[i].n);
             return 1;
         }
-    printf("RESULT stage=%s errno=E%d\n", stage, e);
+    printf("RESULT v1 status=err stage=%s errno=E%d\n", stage, e);
     return 1;
 }
 
@@ -109,8 +113,9 @@ int main(int argc, char **argv)
             }
             if ((size_t)w != n) {
                 close(fd);
-                printf("RESULT stage=write errno=EIO short=%zd\n", w);
-                return 1;
+                printf("RESULT v1 status=short stage=write wrote=%zd want=%zu\n",
+                       w, n);
+                return 3;
             }
         }
         if (close(fd) < 0)
@@ -135,8 +140,9 @@ int main(int argc, char **argv)
         }
         close(fd);
         if (w != len) {
-            printf("RESULT stage=pwrite errno=EIO short=%zd\n", w);
-            return 1;
+            printf("RESULT v1 status=short stage=pwrite wrote=%zd want=%ld\n",
+                   w, len);
+            return 3;
         }
     } else if (!strcmp(op, "read")) {
         char buf[4096];
@@ -187,6 +193,6 @@ int main(int argc, char **argv)
     } else {
         return usage();
     }
-    puts("RESULT ok");
+    puts("RESULT v1 status=ok");
     return 0;
 }

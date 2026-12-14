@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# shellcheck disable=SC2089,SC2090
 #
 # Unit tests of the negative-test oracle (tests/lib_errno_oracle.sh) and of
 # errno_probe. Unprivileged: no mount, no sudo, no network. The oracle is
 # driven with a stub probe so that every way of "failing for the wrong reason"
-# (timeout, crash, wrong errno, transport errno, no server evidence, changed
-# connection, dead session, changed state) is shown to be rejected.
+# is shown to be rejected, including the six counterexamples reproduced in the
+# independent review M002-R (coordination/audits/20261214-1645_codex_m002-review.md):
+#   C1 observe + RESULT ok, C2 observe + ECONNRESET, C3 state reads that fail,
+#   C4 abnormal exit status with a correct line, C5 short write reported as
+#   an errno, C6 server evidence demanded but no log.
 #
 #   tests/test_errno_oracle.sh [path-to-errno_probe]
-# shellcheck disable=SC2089,SC2090
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REAL_PROBE=${1:-$ROOT/build/errno_probe}
@@ -19,110 +22,158 @@ pass=0; fail=0; RES=""; MSG=""
 ok()  { RES=ok; MSG=$1; }
 bad() { RES=bad; MSG="$1 [$2]"; }
 say() { :; }
+# shellcheck source=tests/lib_errno_oracle.sh
 . "$ROOT/tests/lib_errno_oracle.sh"
 
-# t_pass NAME / t_fail NAME REGEX : run expect_errno args after "--"
 verdict() { # want(ok|bad) name regex
   if [ "$RES" = "$1" ] && { [ -z "$3" ] || [[ "$MSG" =~ $3 ]]; }; then
     pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL  $2: wanted $1 /$3/ got $RES: $MSG"; fi
 }
-
-# ---- stub probe: behavior chosen by STUB (a shell snippet) -----------------
-STUBBIN=$T/stub
-cat > "$STUBBIN" <<'STUB'
-#!/usr/bin/env bash
-eval "$STUB"
-STUB
-chmod +x "$STUBBIN"
-PROBE=$STUBBIN
-LOG=$T/server.log
-: > "$LOG"
-printf '[1.000] admit  127.0.0.1:1\n' >> "$LOG"
-export LOG T
-
 run() { RES=""; MSG=""; "$@" >/dev/null; }
 
-STUB='echo "RESULT stage=open errno=ENOENT"; exit 1'; export STUB
-run expect_errno "right errno" ENOENT - x;                   verdict ok  "right errno" ""
-STUB='echo "RESULT stage=open errno=EACCES"; exit 1'; export STUB
-run expect_errno "wrong errno" ENOENT - x;                   verdict bad "wrong errno" "got EACCES, want ENOENT"
-STUB='echo "RESULT ok"'; export STUB
-run expect_errno "unexpected success" ENOENT - x;            verdict bad "unexpected success" "unexpectedly succeeded"
-STUB='sleep 5'; export STUB
-PROBE_TIMEOUT=1 run expect_errno "timeout" ENOENT - x;       verdict bad "timeout" "TIMEOUT"
-STUB='kill -SEGV $$'; export STUB
-run expect_errno "crash" ENOENT - x;                         verdict bad "crash" "no RESULT line"
-STUB='echo usage >&2; exit 2'; export STUB
-run expect_errno "usage error" ENOENT - x;                   verdict bad "usage error" "no RESULT line"
-STUB='echo "RESULT stage=read errno=ECONNRESET"; exit 1'; export STUB
-run expect_errno "disconnect" EACCES - x;                    verdict bad "disconnect" "transport failure ECONNRESET"
-run expect_errno "disconnect wanted" ECONNRESET - x;         verdict ok  "disconnect, if that is the intent" ""
-STUB='echo "RESULT stage=read errno=ESTALE"; exit 1'; export STUB
-run expect_errno "stale" EIO - x;                            verdict bad "stale mount" "transport failure ESTALE"
+STUBBIN=$T/stub
+printf '#!/usr/bin/env bash\neval "$STUB"\n' > "$STUBBIN"; chmod +x "$STUBBIN"
+PROBE=$STUBBIN
+LOG=$T/server.log
+printf '[1.000] admit  127.0.0.1:1\n' > "$LOG"
+export LOG T
+R1='echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 1'
+RW='echo "RESULT v1 status=err stage=write errno=EIO"; exit 1'
+RERR() { echo "echo '[2.000]   127.0.0.1:1 T$1 -> Rerror \"$2\"' >> \"\$LOG\"; $3"; }
 
-# server evidence
-STUB='echo "RESULT stage=write errno=EIO"; exit 1'; export STUB
-run expect_errno "no server evidence" EIO "Invalid argument" x
-verdict bad "refusal with no Rerror in the log" "no Rerror"
-STUB='echo "[2.000]   127.0.0.1:1 T118 -> Rerror \"Invalid argument\"" >> "$LOG"; echo "RESULT stage=write errno=EIO"; exit 1'; export STUB
-run expect_errno "server evidence" EIO "Invalid argument" x; verdict ok  "refusal with Rerror in the log" ""
-STUB='echo "[2.000]   127.0.0.1:1 T118 -> Rerror \"other text\"" >> "$LOG"; echo "RESULT stage=write errno=EIO"; exit 1'; export STUB
-run expect_errno "wrong text" EIO "Invalid argument" x;      verdict bad "different Rerror text" "no Rerror"
-STUB='echo "RESULT stage=write errno=EIO"; exit 1'; export STUB
-run expect_errno "text skipped" EIO - x;                      verdict ok  "text check skipped with -" ""
-# an OLD Rerror line must not count for a later call
+stub() { STUB=$1; export STUB; }
+
+# ---- baseline: right stage, right errno
+stub "$R1"; run expect_errno "ok" open ENOENT - x;                 verdict ok  "right stage and errno" ""
+stub 'echo "RESULT v1 status=err stage=open errno=EACCES"; exit 1'
+run expect_errno "w" open ENOENT - x;                              verdict bad "wrong errno" "got EACCES, want ENOENT"
+stub 'echo "RESULT v1 status=err stage=read errno=ENOENT"; exit 1'
+run expect_errno "w" open ENOENT - x;                              verdict bad "wrong stage" "stage 'read'"
+stub 'echo "RESULT v1 status=ok"'
+run expect_errno "w" open ENOENT - x;                              verdict bad "unexpected success" "SUCCEEDED"
+stub 'echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 0'
+run expect_errno "w" open ENOENT - x;                              verdict bad "status/exit code disagree" "disagrees"
+
+# ---- the six counterexamples from the review
+stub 'echo "RESULT v1 status=ok"'
+run observe_errno "c1" - x;                                        verdict bad "C1 observe accepted success" "SUCCEEDED"
+stub 'echo "RESULT v1 status=err stage=stat errno=ECONNRESET"; exit 1'
+run observe_errno "c2" - x;                                        verdict bad "C2 observe accepted a disconnect" "transport failure ECONNRESET"
+stub "$R1"
+STATE_PATHS="$T/missing1 $T/missing2" run expect_errno "c3" open ENOENT - x
+verdict bad "C3 state reads that fail" "cannot read state"
+stub 'echo "RESULT v1 status=err stage=open errno=ENOENT"; kill -SEGV $$'
+run expect_errno "c4" open ENOENT - x;                             verdict bad "C4 abnormal status" "abnormally"
+stub 'echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 139'
+run expect_errno "c4b" open ENOENT - x;                            verdict bad "C4b exit 139 with a correct line" "abnormally"
+stub 'echo "RESULT v1 status=short stage=write wrote=1 want=2"; exit 3'
+run expect_errno "c5" write EIO - x;                               verdict bad "C5 short write is not an errno" "short write"
+stub "$RW"
+( unset LOG; run expect_errno "c6" write EIO "118:Invalid argument" x; verdict bad "C6 evidence demanded without a log" "log required" )
+LOG=$T/does-not-exist run expect_errno "c6b" write EIO "118:Invalid argument" x
+verdict bad "C6b unreadable log" "log required"
+
+# ---- probe output hygiene
+stub 'echo "RESULT v1 status=err stage=open errno=ENOENT"; echo "RESULT v1 status=ok"; exit 1'
+run expect_errno "w" open ENOENT - x;                              verdict bad "two RESULT lines" "2 lines"
+stub 'echo noise; echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 1'
+run expect_errno "w" open ENOENT - x;                              verdict bad "extra output line" "2 lines"
+stub 'echo usage >&2; exit 2'
+run expect_errno "w" open ENOENT - x;                              verdict bad "usage error" "malformed"
+stub 'echo "RESULT stage=open errno=ENOENT"; exit 1'
+run expect_errno "w" open ENOENT - x;                              verdict bad "old format" "malformed"
+stub 'sleep 5'
+PROBE_TIMEOUT=1 run expect_errno "w" open ENOENT - x;              verdict bad "timeout" "TIMEOUT"
+stub 'trap "" TERM; sleep 30'
+t0=$(date +%s); PROBE_TIMEOUT=1 run expect_errno "w" open ENOENT - x; t1=$(date +%s)
+verdict bad "stubborn child is killed" "TIMEOUT"
+[ $((t1 - t0)) -le 8 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  stubborn child not bounded: $((t1-t0)) s"; }
+stub 'echo "RESULT v1 status=err stage=stat errno=ECONNRESET"; exit 1'
+run expect_errno "w" stat EACCES - x;                              verdict bad "disconnect for the wrong errno" "transport failure"
+run expect_errno "w" stat ECONNRESET - x;                          verdict ok  "disconnect, if that is the intent" ""
+
+# ---- server evidence is windowed, typed and exact
+stub "$RW"
+run expect_errno "w" write EIO "118:Invalid argument" x;           verdict bad "no Rerror logged" "no 'T118"
+stub "$(RERR 118 'Invalid argument' "$RW")"
+run expect_errno "w" write EIO "118:Invalid argument" x;           verdict ok  "Rerror inside the window" ""
+stub "$(RERR 112 'Invalid argument' "$RW")"
+run expect_errno "w" write EIO "118:Invalid argument" x;           verdict bad "Rerror of another request type" "no 'T118"
+stub "$(RERR 118 'other text' "$RW")"
+run expect_errno "w" write EIO "118:Invalid argument" x;           verdict bad "different text" "no 'T118"
 printf '[3.000]   127.0.0.1:1 T118 -> Rerror "Old"\n' >> "$LOG"
-run expect_errno "old line" EIO "Old" x;                      verdict bad "stale log line is not evidence" "no Rerror"
+stub "$RW"
+run expect_errno "w" write EIO "118:Old" x;                        verdict bad "old log line is not evidence" "no 'T118"
+# a line written AFTER the probe returned (by a later check) is outside the window
+alive_logs() { printf '[4.000]   127.0.0.1:1 T118 -> Rerror "Late"\n' >> "$LOG"; return 0; }
+ALIVE=alive_logs run expect_errno "w" write EIO "118:Late" x;      verdict bad "log written after the probe" "no 'T118"
+stub "$(RERR 118 'Other' "$RW")"
+ALIVE=alive_logs run expect_errno "w" write EIO "118:Late" x;      verdict bad "late line beyond a non-empty window" "no 'T118"
+stub "$RW"
+run expect_errno "w" write EIO "bogus" x;                          verdict bad "malformed spec" "bad RERROR spec"
 
-# connection identity
-STUB='echo "[4.000] close  127.0.0.1:1 (peer left)" >> "$LOG"; echo "RESULT stage=open errno=ENOENT"; exit 1'; export STUB
-run expect_errno "reconnect" ENOENT - x;                      verdict bad "connection closed during call" "connection changed"
+# ---- continuity: same connection, session alive, state intact, nothing created
+stub "$R1"
+alive_closes() { printf '[5.000] close  127.0.0.1:1 (peer left)\n' >> "$LOG"; return 0; }
+ALIVE=alive_closes run expect_errno "w" open ENOENT - x;           verdict bad "connection closed after the probe" "connection changed"
+dead() { return 1; }
+ALIVE=dead run expect_errno "w" open ENOENT - x;                   verdict bad "dead before" "precondition"
+n=0; alive_flip() { n=$((n+1)); [ $n -le 1 ]; }
+ALIVE=alive_flip run expect_errno "w" open ENOENT - x;             verdict bad "dead after" "no longer works"
+alive() { return 0; }
+ALIVE=alive run expect_errno "w" open ENOENT - x;                  verdict ok  "alive throughout" ""
+echo AAAA > "$T/f"
+stub 'echo BBBB > "$T/f"; echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 1'
+STATE_PATHS="$T/f" run expect_errno "w" open ENOENT - x;           verdict bad "same size, other content" "changed"
+echo AAAA > "$T/f"
+stub 'echo AAAAAA > "$T/f"; echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 1'
+STATE_PATHS="$T/f" run expect_errno "w" open ENOENT - x;           verdict bad "size changed" "changed"
+echo AAAA > "$T/f"; stub "$R1"
+STATE_PATHS="$T/f" run expect_errno "w" open ENOENT - x;           verdict ok  "state kept" ""
+# post-read failure: the file vanishes during the probe
+stub 'rm -f "$T/f"; echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 1'
+echo AAAA > "$T/f"
+STATE_PATHS="$T/f" run expect_errno "w" open ENOENT - x;           verdict bad "state unreadable afterwards" "after the refusal"
+# a refused creation must leave nothing behind
+stub 'echo made > "$T/newfile"; echo "RESULT v1 status=err stage=open errno=EACCES"; exit 1'
+PROBE=$STUBBIN ABSENT_PATHS="$T/newfile" run expect_errno "w" open EACCES - x
+verdict bad "refused create left a file" "should not exist"
 
-# session survival and unchanged state
-STUB='echo "RESULT stage=open errno=ENOENT"; exit 1'; export STUB
-dead() { return 1; }; alive() { return 0; }
-ALIVE=dead run expect_errno "dead" ENOENT - x;                verdict bad "session dead after refusal" "no longer functional"
-ALIVE=alive run expect_errno "alive" ENOENT - x;              verdict ok  "session alive" ""
-echo 0 > "$T/state"
-STUB='echo 1 > "$T/state"; echo "RESULT stage=open errno=ENOENT"; exit 1'; export STUB
-STATE_CMD='cat "$T/state"' run expect_errno "state" ENOENT - x; verdict bad "state changed" "state changed"
-STUB='echo "RESULT stage=open errno=ENOENT"; exit 1'; export STUB
-STATE_CMD='cat "$T/state"' run expect_errno "state kept" ENOENT - x; verdict ok "state unchanged" ""
+# observe: free errno, still strict about everything else
+stub "$(RERR 110 'protocol botch' 'echo "RESULT v1 status=err stage=stat errno=EIO"; exit 1')"
+run observe_errno "o" "110:protocol botch" x;                       verdict ok  "observe records" "OBSERVED.*errno=EIO"
+stub 'echo "RESULT v1 status=err stage=stat errno=EIO"; exit 1'
+run observe_errno "o" "110:protocol botch" x;                       verdict bad "observe needs the evidence" "no 'T110"
+stub 'sleep 5'
+PROBE_TIMEOUT=1 run observe_errno "o" - x;                          verdict bad "observe rejects a timeout" "TIMEOUT"
+ALIVE=dead run observe_errno "o" - x;                               verdict bad "observe needs a live session" "precondition"
 
-# observe_errno: records without judging the errno, still demands evidence
-STUB='echo "[5.000]   127.0.0.1:1 T110 -> Rerror \"protocol botch\"" >> "$LOG"; echo "RESULT stage=stat errno=EIO"; exit 1'; export STUB
-run observe_errno "observe" "protocol botch" x;                verdict ok  "observe records the errno" "OBSERVED.*errno=EIO"
-STUB='echo "RESULT stage=stat errno=EIO"; exit 1'; export STUB
-run observe_errno "observe" "protocol botch" x;                verdict bad "observe still needs the server evidence" "no Rerror"
-STUB='sleep 5'; export STUB
-PROBE_TIMEOUT=1 run observe_errno "observe" - x;               verdict bad "observe rejects a timeout" "TIMEOUT"
-ALIVE=dead STUB='echo "RESULT ok"' run observe_errno "observe" - x; verdict bad "observe needs a live session" "no longer functional"
-
-echo 0 > "$T/state"
-STUB='echo 1 > "$T/state"; echo "RESULT stage=truncate errno=EIO"; exit 1'; export STUB
-STATE_CMD='cat "$T/state"' run observe_errno "observe state" - x; verdict bad "observe: state changed" "state changed"
-
-# ---- the real probe on a scratch directory ---------------------------------
-PROBE=$REAL_PROBE; unset STUB LOG
+# ---- the real probe on a scratch directory
+PROBE=$REAL_PROBE; unset STUB LOG ALIVE
 D=$T/d; mkdir "$D"; echo hi > "$D/file"; mkdir "$D/sub"
-probe_is() { # want-line-regex args...
-  local want=$1 out; shift
-  out=$("$REAL_PROBE" "$@" 2>&1); if [[ "$out" =~ $want ]]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL  probe $*: got '$out' want /$want/"; fi; }
-probe_is '^RESULT stage=stat errno=ENOENT$'   stat "$D/missing"
-probe_is '^RESULT stage=chdir errno=ENOTDIR$' chdir "$D/file"
-probe_is '^RESULT stage=open errno=EISDIR$'   open "$D/sub" wronly
-probe_is '^RESULT stage=mkdir errno=EEXIST$'  mkdir "$D/sub"
-probe_is '^RESULT stage=open errno=ENOENT$'   open "$D/nodir/x" wronly,creat
-probe_is '^RESULT ok$'                        open "$D/new" wronly,creat,trunc "data"
-probe_is '^RESULT ok$'                        read "$D/new"
-probe_is '^RESULT ok$'                        pwrite "$D/new" 100 10
-probe_is '^RESULT ok$'                        opendir "$D"
-probe_is '^RESULT ok$'                        truncate "$D/new" 5
-probe_is '^RESULT stage=truncate errno=ENOENT$' truncate "$D/none" 5
-probe_is '^RESULT stage=unlink errno=ENOENT$' unlink "$D/zzz"
-[ "$(wc -c < "$D/new")" = 5 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  pwrite size"; }
+probe_is() { local want=$1 out rc; shift
+  out=$("$REAL_PROBE" "$@" 2>&1); rc=$?
+  if [[ "$out" =~ $want ]]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL  probe $*: got '$out' rc=$rc want /$want/"; fi; }
+probe_is '^RESULT v1 status=err stage=stat errno=ENOENT$'   stat "$D/missing"
+probe_is '^RESULT v1 status=err stage=chdir errno=ENOTDIR$' chdir "$D/file"
+probe_is '^RESULT v1 status=err stage=open errno=EISDIR$'   open "$D/sub" wronly
+probe_is '^RESULT v1 status=err stage=mkdir errno=EEXIST$'  mkdir "$D/sub"
+probe_is '^RESULT v1 status=err stage=open errno=ENOENT$'   open "$D/nodir/x" wronly,creat
+probe_is '^RESULT v1 status=ok$'                            open "$D/new" wronly,creat,trunc "data"
+probe_is '^RESULT v1 status=ok$'                            read "$D/new"
+probe_is '^RESULT v1 status=ok$'                            pwrite "$D/new" 100 10
+probe_is '^RESULT v1 status=ok$'                            opendir "$D"
+probe_is '^RESULT v1 status=ok$'                            truncate "$D/new" 5
+probe_is '^RESULT v1 status=err stage=truncate errno=ENOENT$' truncate "$D/none" 5
+probe_is '^RESULT v1 status=err stage=unlink errno=ENOENT$' unlink "$D/zzz"
+[ "$(wc -c < "$D/new")" = 5 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  pwrite/truncate size"; }
 "$REAL_PROBE" bogus x >/dev/null 2>&1; [ $? = 2 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  usage exit"; }
 "$REAL_PROBE" open "$D/file" nonsense >/dev/null 2>&1; [ $? = 2 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  bad flags exit"; }
+# the real probe through the real oracle, end to end
+RES=""; PROBE=$REAL_PROBE STATE_PATHS="$D/file" ABSENT_PATHS="$D/nodir" expect_errno "real" stat ENOENT - stat "$D/missing" >/dev/null
+verdict ok "oracle + real probe" ""
+RES=""; PROBE=$REAL_PROBE expect_errno "real" open ENOENT - open "$D/file" rdonly >/dev/null
+verdict bad "oracle + real probe, success is not a refusal" "SUCCEEDED"
 
 echo "test_errno_oracle: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
