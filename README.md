@@ -60,7 +60,7 @@ See the project issues for protocol groundwork, Linux interoperability, ESP32 po
 
 A POSIX TCP transport (`src/posix/`, `include/e9p/e9p_tcp.h`) and a synthetic resource tree (`examples/`) serve it. `ls`, `cat`, `stat`, writes, `..`, permissions, fsync, concurrent access, remount and recovery were run through the real Linux client: see [linux-mount.md](docs/linux-mount.md) for the procedure, kernel, mount options and measured results.
 
-Not done: blocking reads (`tail -f` does not follow), reported file lengths (declared length is always 0), reconnection inside a mount (the kernel does not do it), measurement of silent network loss, ESP-IDF port, hardware validation. See `docs/` for what is measured, estimated or unverified.
+Not done: blocking reads and event streams (`tail -f` follows finite content that grows, not changing state), reconnection inside a mount (the kernel does not do it), measurement of silent network loss (script written, not run, needs approval), ESP-IDF port, hardware validation. File lengths are reported by an optional provider callback; the synthetic provider uses it. See `docs/` for what is measured, estimated or unverified.
 
 ```sh
 make test SAN=1    # build and run host tests with ASan + UBSan (includes TCP transport tests)
@@ -68,6 +68,6 @@ make server        # build/e9p_synth_server, POSIX TCP server over the synthetic
 tests/mount_smoke.sh   # real Linux mount test, needs sudo (see docs/linux-mount.md)
 ```
 
-Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey](docs/survey.md), [interfaces](docs/interfaces.md), [protocol semantics](docs/semantics.md), [transport contract](docs/transport.md), [memory](docs/memory.md), [Linux mount results](docs/linux-mount.md).
+Documents: [architecture decisions](docs/architecture.md), [critical review](docs/review.md), [survey](docs/survey.md), [interfaces](docs/interfaces.md), [protocol semantics](docs/semantics.md), [transport contract](docs/transport.md), [memory](docs/memory.md), [Linux mount results](docs/linux-mount.md), [ESP-IDF handoff](docs/esp-idf-handoff.md).
 
 License: [MIT](LICENSE).

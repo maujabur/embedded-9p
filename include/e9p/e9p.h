@@ -177,7 +177,7 @@ typedef struct e9p_provider {
 typedef struct e9p_config {
     uint32_t msize_max;   /* >= E9P_MSIZE_MIN; rx AND tx buffers must be at
                              least this big. Linux needs >= 4096.          */
-    uint16_t max_fids;    /* >= 1; suggested default 32                    */
+    uint16_t max_fids;    /* >= 1; recommended 64, reduced profile 32    */
     uint16_t max_pending; /* reserved for deferred replies; MUST be 0 now  */
 } e9p_config;
 

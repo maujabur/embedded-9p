@@ -1,0 +1,54 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T01:40:41Z
+git:    cf2127f
+phase:  length
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=4096
+server: /home/user/code/big-system/embedded-9p/build/plain/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1 --no-length
+== mount
+PASS  mount
+127.0.0.1 /mnt/e9p 9p rw,relatime,access=any,msize=4096,trans=tcp,noextend,port=5640 0 0
+PASS  mount appears as 9p
+== reported sizes
+INFO  [no-length] stat size version: got '0' (would want '20')
+INFO  [no-length] stat size status: got '0' (would want '62')
+INFO  [no-length] stat size pattern: got '0' (would want '1048576')
+INFO  [no-length] stat size led: got '0' (would want '2')
+INFO  [no-length] stat size sink: got '0' (would want '0')
+INFO  [no-length] stat size of a directory: got '0' (would want '0')
+INFO  [no-length] ls -l shows the size of version: got '0' (would want '20')
+PASS  cat pattern md5 with real size
+PASS  cat version with real size
+PASS  wc -c version
+PASS  head -c 5 version
+== copy tools
+PASS  cp pattern md5
+PASS  cp version
+PASS  cp status is 62 bytes
+PASS  dd pattern md5
+INFO  mmap of a file (cache=none): ValueError: cannot mmap an empty file
+== finite mutable content: scratch
+INFO  [no-length] size after write: got '0' (would want '3')
+INFO  after one append: more| (size 0)
+INFO  [no-length] append lands at the end: got 'more|' (would want 'hi|more|')
+INFO  [no-length] 11 appends give 12 lines: got '1' (would want '12')
+INFO  [no-length] size follows appends: got '0' (would want '7')
+INFO  [no-length] size after ': >': got '0' (would want '0')
+INFO  truncate -s 3 of 'abcdef': content 'abc' size 0
+INFO  [no-length] truncate shrinks: got '0' (would want '3')
+INFO  [no-length] truncate extends (zero filled): got '616263000000' (would want '616263000000')
+INFO  [no-length] tail -n 2: got 'c|d|' (would want 'c|d|')
+INFO  [no-length] tail -c 4: got 'c|d|' (would want 'c|d|')
+INFO  [no-length] tail -n +3: got 'c|d|' (would want 'c|d|')
+== tail -f on growing content (scratch, appended through the mount)
+INFO  tail -f scratch output: start|tail: /mnt/e9p/scratch: file truncated|start|tail: /mnt/e9p/scratch: file truncated|add1||tail: /mnt/e9p/scratch: file truncated|add2||tail: /mnt/e9p/scratch: file truncated|add3||tail: /mnt/e9p/scratch: file truncated|add4||tail: /mnt/e9p/scratch: file truncated|add5||
+INFO  [no-length] tail -f shows start + 5 appends once each: got 'start tail: /mnt/e9p/scratch: file truncated start tail: /mnt/e9p/scratch: file truncated add1  tail: /mnt/e9p/scratch: file truncated add2  tail: /mnt/e9p/scratch: file truncated add3  tail: /mnt/e9p/scratch: file truncated add4  tail: /mnt/e9p/scratch: file truncated add5  ' (would want 'start add1 add2 add3 add4 add5 ')
+== tail -f on instantaneous state (same width, changes)
+INFO  button before: 0, after 3 toggles: 1
+INFO  tail -f button output: 0|tail: /mnt/e9p/gpio/button: file truncated|0|  (the file changed three times)
+PASS  cat sees each state change at once (cache=none)
+INFO  tail -f status (5 s): up=00000014s conns=01 wait=00 fidpeak=004 frames=000000001521|tail: /mnt/e9p/status: file truncated|up=00000014s conns=01 wait=00 fidpeak=004 frames=000000001528|
+INFO  tail -f version (4 s): embedded-9p synth 0|tail: /mnt/e9p/version: file truncated|embedded-9p synth 0|
+INFO  final status: up=00000023s conns=01 wait=00 fidpeak=004 frames=000000001555
+
+RESULT: 11 passed, 0 failed

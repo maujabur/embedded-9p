@@ -10,7 +10,8 @@ Everything here was run on one machine and one kernel. Numbers marked
 | Kernel | `Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15)` |
 | 9p support | modules `9p`, `9pnet`, `9pnet_fd` (`CONFIG_9P_FS=m`, `CONFIG_NET_9P_FD=m`) |
 | Server | `build/plain/e9p_synth_server`, `127.0.0.1:5640`, `-O2` |
-| Code under test | `48d7300` (see git log for later changes) |
+| Code under test | `48d7300` for sections 1 to 7; later commits for section 8 and the 64-fid rows (see git log) |
+| Tools | `gcc 14.2.0`, `clang 19.1.7`, `gcc-multilib 14.2.0`, `arm-none-eabi-gcc 14.2.1`, `tc`/`ip` from iproute2 |
 
 ## Mount options used
 
@@ -67,6 +68,9 @@ MSIZE=8192 SERVER_ARGS="--msize 4096 --conns 1 --waiting 1" tests/mount_smoke.sh
                                            # ESP32 candidate profile
 MSIZE=4096 tests/mount_smoke.sh -p recovery   # kill/freeze/restart the server
 tests/mount_admission.sh                   # second mount vs. --conns 1
+MSIZE=4096 SERVER_ARGS="--msize 4096 --conns 1 --waiting 1" tests/mount_smoke.sh -p length
+                                           # reported sizes, append, tail -f, cp (section 8)
+tests/netns_silent_loss.sh                 # silent loss: needs sudo ip netns / tc (section 9)
 ```
 
 Every write test runs only after `require_mounted` confirms a 9p mount, so a
@@ -83,6 +87,11 @@ failed mount can never write into the plain directory underneath.
 | recovery phase | 10 passed, 0 failed |
 | admission (second mount, `--conns 1`) | second mount refused after 3036 ms, first mount unaffected |
 | `make SAN=1 test` (codec, core, TCP) | 0 failures |
+| functional, 64 fids (new default), ESP profile | 66 passed, 0 failed (`results/functional-64fids.txt`) |
+| functional, 32 fids (reduced profile) | 66 passed, 0 failed (`results/functional-32fids.txt`) |
+| length phase, provider with the callback | 29 passed, 0 failed (`results/length-on.txt`) |
+| length phase, `--no-length` (old behaviour) | recorded only, nothing judged (`results/length-off.txt`) |
+| recovery phase, repeated after the length/64-fid changes | 10 passed, 0 failed |
 
 The functional phase covers: mount/umount; `ls`, `ls -l`, `ls -la`, `stat`;
 `cat` of files whose declared length is 0 (a 1 MiB file with matching md5, also
@@ -105,9 +114,10 @@ With a table of 32, the 25th simultaneous `open()` failed with `EMFILE`
 and recovered when the descriptors were closed. Inference, not verified in the
 kernel source: the client keeps one fid per cached dentry plus one per open
 file, so the budget is about *(distinct paths touched, 8 here) + (files open at
-once)*. 32 fids allow roughly 24 simultaneous opens in this tree. The core
-costs 16 bytes per fid on 32-bit ARM (docs/memory.md), so 64 fids cost 1 KiB if
-the product needs more. The default is not changed by this mission.
+once)*. A second run with 64 fids (the new default, decided by 005) held 56
+files open and failed at the 57th, which matches that rule (64 - 8 = 56). The
+core costs 16 bytes per fid on 32-bit ARM (docs/memory.md): 64 fids add 512
+bytes per connection over the 32-fid reduced profile.
 
 All processes on a mount share **one** TCP connection and one session
 (8 parallel workers still gave `conns=01`; **M**). A second connection appears
@@ -193,14 +203,63 @@ mount's connection was held, then closed after the grace period, so `mount`
 failed with `Connection reset by peer` after 3036 ms; the first mount kept
 working (`results/admission-server.log`).
 
-## Proposals for 005 (not implemented)
+## 8. Reported length (P1) against append, truncate, tail, tail -f, cp
 
-* **P1: provider-reported length.** An optional provider callback giving the
-  current length of a node would make `>>`, `tail -f`'s size checks and `ls -l`
-  sizes correct for `scratch`-like files. It changes the `Tstat` contents and
-  the interface, so it needs a decision.
-* **P2: fid budget.** Keep 32, or document 64 for deployments with many open
-  files (+16 B per fid).
-* **P3: silent-loss measurement.** Approve a throwaway network namespace with
-  `tc netem` (`sudo ip netns`, no persistent change) to measure keepalive and
-  client behaviour under packet loss.
+Same server, same kernel, same commands, with and without the provider's
+`length` callback (`--no-length`). **M**, kernel 6.12.113, msize 4096.
+
+| Command on the mount | Without the callback (declared size 0) | With the callback |
+|---|---|---|
+| `stat -c %s version` / `ls -l` | 0 | 20 (correct) |
+| `printf 'hi\n' > scratch; echo more >> scratch` | `more` (append at offset 0, `hi` lost) | `hi`, `more` |
+| 11 appends | 1 line | 12 lines |
+| `truncate -s 3` of `abcdef`, then `stat` | content `abc`, size 0 | content `abc`, size 3 |
+| `truncate -s 6` | zero-filled to 6 | zero-filled to 6 |
+| `tail -n 2`, `tail -c 4`, `tail -n +3` | correct | correct |
+| `tail -f scratch` while 5 lines are appended through the mount | prints the text, then `file truncated` and the whole file again on every poll | `start`, `add1`..`add5`, each once, no warnings |
+| `tail -f` on `button` while SIGUSR1 toggles it 3 times | `0`, `file truncated`, `0` | `0` and nothing more |
+| `tail -f status` (changing text of constant width) | repeats with `file truncated` | one line, nothing more |
+| `cat button` after a toggle | new value at once | new value at once |
+| `cp` of `pattern` (1 MiB), `version`, `status`; `dd` | n/a | md5 / content correct |
+| `mmap` of `version` | `cannot mmap an empty file` | readable (`b'embed'`) |
+
+Reading of the result:
+
+* **Finite content** (`scratch`, `version`, `pattern`): the real length fixes
+  `>>`, `truncate`, `ls -l`, `cp`, `mmap` and `tail -f`. These were failures of
+  the synthetic file's declared size, now fixed. Not a protocol limit.
+* **Instantaneous state**: the real length does *not* make `tail -f` follow it.
+  The value changes but its size does not, and `tail -f` watches the size. A
+  fixed width (`led`, `button`, `status`) was chosen precisely so `stat` and
+  `read` agree; the price is that `tail -f` is silent. That is a limit of the
+  file model plus the absence of blocking reads, not a bug. Following a
+  state needs polling with `cat`, or the `events` stream of issue #4.
+* The effect on the old behaviour is only in the table's left column; with the
+  callback absent the core still reports 0, so providers written earlier work
+  unchanged (unit test `test_length`).
+* Not tested: a state whose size changes between `stat` and `read` (the rules
+  in semantics.md say to avoid it), and writers other than the mounting client.
+
+## 9. Silent network loss (P3): prepared, **not run**
+
+`tests/netns_silent_loss.sh` builds two throw-away network namespaces joined by
+a veth pair, runs the server in one and `mount` in the other, and injects loss
+with `tc netem`. The host's interfaces, routes, firewall and sysctls are not
+touched; both namespaces are removed on exit (also on Ctrl-C or failure), a
+normal `umount` comes first, and the script refuses to start if the
+namespaces, the mount point or the port already exist. Scenarios: S1 client
+vanished (idle), S2 reply left unacked (with and without `TCP_USER_TIMEOUT`),
+S3 server vanished with a request in flight (outages of 10 s and 60 s, then
+heal), S4 idle outage, S5 server frozen with TCP up.
+
+It needs `sudo` for `ip netns`, `ip link`, `tc`, `mount`, `umount`, so it
+waits for the owner's approval. No timing from it is claimed anywhere in
+this repository. The only related analysis is in transport.md ("Why keepalive
+alone is not enough") and it is labelled as such.
+
+
+## Proposals for 005 (status)
+
+* **P1 (reported length): done**, section 8.
+* **P2 (64 fids): done**, section 1; 32 stays available as the reduced profile.
+* **P3 (silent loss): script written, waiting for the owner's approval**, section 9.

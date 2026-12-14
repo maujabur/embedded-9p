@@ -1,0 +1,144 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T01:40:06Z
+git:    cf2127f
+phase:  functional
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=4096
+server: /home/user/code/big-system/embedded-9p/build/plain/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1 --fids 32
+== mount
+PASS  mount
+127.0.0.1 /mnt/e9p 9p rw,relatime,access=any,msize=4096,trans=tcp,noextend,port=5640 0 0
+PASS  mount appears as 9p
+== ls / stat
+PASS  ls root
+PASS  ls -l
+total 1025
+dr-xr-xr-x 2 4294967294 4294967294       0 dez 31  1969 gpio
+-r--r--r-- 1 4294967294 4294967294 1048576 dez 31  1969 pattern
+drwx------ 2 4294967294 4294967294       0 dez 31  1969 private
+-rw-rw-rw- 1 4294967294 4294967294       0 dez 31  1969 scratch
+-rw------- 1 4294967294 4294967294       0 dez 31  1969 secret
+--w--w--w- 1 4294967294 4294967294       0 dez 31  1969 sink
+-r--r--r-- 1 4294967294 4294967294      62 dez 31  1969 status
+-r--r--r-- 1 4294967294 4294967294      20 dez 31  1969 version
+PASS  ls gpio
+PASS  ls -la
+PASS  stat file
+  File: /mnt/e9p/version
+  Size: 20        	Blocks: 1          IO Block: 4096   regular file
+Device: 0,36	Inode: 4           Links: 1
+Access: (0444/-r--r--r--)  Uid: (4294967294/ UNKNOWN)   Gid: (4294967294/ UNKNOWN)
+Access: 1969-12-31 21:00:00.000000000 -0300
+Modify: 1969-12-31 21:00:00.000000000 -0300
+Change: 1969-12-31 21:00:00.000000000 -0300
+ Birth: -
+  File: /mnt/e9p/status
+  Size: 62        	Blocks: 1          IO Block: 4096   regular file
+Device: 0,36	Inode: 5           Links: 1
+Access: (0444/-r--r--r--)  Uid: (4294967294/ UNKNOWN)   Gid: (4294967294/ UNKNOWN)
+Access: 1969-12-31 21:00:00.000000000 -0300
+Modify: 1969-12-31 21:00:00.000000000 -0300
+Change: 1969-12-31 21:00:00.000000000 -0300
+ Birth: -
+  File: /mnt/e9p/gpio
+  Size: 0         	Blocks: 0          IO Block: 4096   directory
+Device: 0,36	Inode: 6           Links: 2
+Access: (0555/dr-xr-xr-x)  Uid: (4294967294/ UNKNOWN)   Gid: (4294967294/ UNKNOWN)
+Access: 1969-12-31 21:00:00.000000000 -0300
+Modify: 1969-12-31 21:00:00.000000000 -0300
+Change: 1969-12-31 21:00:00.000000000 -0300
+ Birth: -
+PASS  stat type of dir
+PASS  stat perms version
+PASS  stat size of version
+INFO  status after ls/stat: up=00000000s conns=01 wait=00 fidpeak=003 frames=000000000256
+== cat (declared length 0)
+PASS  cat version
+PASS  cat status is one 62-byte line
+PASS  cat led
+PASS  cat button
+PASS  cat pattern 1 MiB md5
+INFO  1 MiB cat took 261 Tread frames (msize=4096)
+INFO  dd bs=1M took 259 Tread frames
+INFO  1 MiB cat wall time: .032316796 s (msize=4096)
+PASS  dd bs=512 pattern md5
+PASS  dd bs=1M pattern md5
+PASS  dd bs=7 count=3 skip=2 (offset reads)
+== writes
+PASS  echo 1 > led
+PASS  led reads back 1
+PASS  echo 0 > led
+PASS  led reads back 0
+PASS  echo 2 > led is rejected  (bash: line 1: echo: write error: Input/output error)
+PASS  led unchanged after bad write
+PASS  echo hello > scratch
+PASS  scratch reads back
+PASS  overwrite shorter (O_TRUNC)
+PASS  scratch after truncating rewrite
+PASS  append >> scratch
+INFO  scratch after append: hi|more|
+PASS  dd 16 KiB into scratch
+PASS  16 KiB scratch round trip
+PASS  write past scratch capacity  (dd: error writing '/mnt/e9p/scratch': No space left on device | 5+0 records in | 4+0 records out | 16384 bytes (16 kB, 16 KiB) copied, 0.000895387 s, 18.3 MB/s)
+PASS  write to sink
+== rejected writes leave state unchanged
+PASS  led still 1 after rejected writes
+PASS  scratch unchanged after write at capacity
+PASS  version unchanged after refused write
+== directories
+PASS  cd gpio; ls ..
+PASS  pwd in gpio
+PASS  cd ../gpio/..
+PASS  cd .. above mount root
+PASS  path with .. in the middle
+PASS  cd into a file  (bash: line 1: cd: /mnt/e9p/version: Not a directory)
+PASS  ls missing file  (ls: cannot access '/mnt/e9p/nothere': No such file or directory)
+== permissions (as user)
+PASS  write to read-only file  (bash: line 1: /mnt/e9p/version: Permission denied)
+PASS  read 0600 file  (cat: /mnt/e9p/secret: Permission denied)
+PASS  list unsearchable dir  (ls: cannot open directory '/mnt/e9p/private': Permission denied)
+PASS  read file in 0700 dir  (cat: /mnt/e9p/private/inside: Permission denied)
+PASS  read a write-only file  (cat: /mnt/e9p/sink: Permission denied)
+PASS  touch new file (create)  (touch: cannot touch '/mnt/e9p/newfile': Permission denied)
+PASS  mkdir  (mkdir: cannot create directory ‘/mnt/e9p/newdir’: Permission denied)
+PASS  rm  (rm: cannot remove '/mnt/e9p/scratch': Permission denied)
+PASS  chmod  (chmod: changing permissions of '/mnt/e9p/scratch': Operation not permitted)
+== permissions (as root: kernel allows, the SERVER must refuse)
+PASS  root reads 0600 file  (cat: /mnt/e9p/secret: Permission denied)
+PASS  root lists unsearchable  (ls: cannot open directory '/mnt/e9p/private': Permission denied)
+PASS  root writes read-only  (bash: line 1: /mnt/e9p/version: Permission denied)
+== fsync
+PASS  fsync on scratch (python os.fsync)
+PASS  dd conv=fsync
+INFO  fsync on a directory: OSError: [Errno 22] Invalid argument (EINVAL comes from the kernel: v9fs directories have no fsync op)
+== repeated and concurrent access
+PASS  300 sequential cats
+PASS  100 sequential ls -l
+PASS  8 parallel workers x 100 rounds, no errors
+PASS  4 parallel 1 MiB reads agree
+PASS  parallel read content is right
+== FID peak
+INFO  status before: up=00000003s conns=01 wait=00 fidpeak=012 frames=000000038867
+INFO  descriptor #25 failed: [Errno 24] Too many open files: '/mnt/e9p/version'
+INFO  status unreadable while the fid table is full: [Errno 24] Too many open files: '/mnt/e9p/status'
+INFO  status after closing:    up=00000003s conns=01 wait=00 fidpeak=032 frames=000000038973
+PASS  mount still healthy after fid pressure
+== tail
+INFO  tail /mnt/e9p/version -> 'embedded-9p synth 0|'
+INFO  tail -n 1 /mnt/e9p/version -> 'embedded-9p synth 0|'
+INFO  tail -c 5 /mnt/e9p/version -> 'th 0|'
+INFO  tail /mnt/e9p/status -> 'up=00000003s conns=01 wait=00 fidpeak=032 frames=000000039032|'
+INFO  tail -n 1 /mnt/e9p/scratch -> 'c|'
+INFO  tail -n 2 /mnt/e9p/scratch -> 'b|c|'
+INFO  tail -c 3 /mnt/e9p/scratch -> '|c|'
+INFO  tail -n +2 /mnt/e9p/scratch -> 'b|c|'
+INFO  tail -c +1 /mnt/e9p/version -> 'embedded-9p synth 0|'
+INFO  tail -f version (3 s) -> 'embedded-9p synth 0|'
+INFO  tail -F status (3 s) -> 'up=00000006s conns=01 wait=00 fidpeak=032 frames=000000039100|'
+INFO  final status: up=00000009s conns=01 wait=00 fidpeak=032 frames=000000039116
+== umount / remount x20
+PASS  umount
+PASS  no longer mounted
+PASS  20 mount/read/umount cycles
+
+RESULT: 66 passed, 0 failed

@@ -52,7 +52,7 @@ returned yet), `E9P_DROP` (close the connection). Message behavior is in
 | Field | Meaning | Constraint |
 |---|---|---|
 | `msize_max` | largest frame; rx and tx buffers must each be this big | `>= 256` (`E9P_MSIZE_MIN`). Linux needs `>= 4096` |
-| `max_fids` | FID table size | `>= 1`; suggested 32 |
+| `max_fids` | FID table size | `>= 1`; **recommended 64**, reduced profile 32 (see docs/memory.md, docs/linux-mount.md) |
 | `max_pending` | reserved for deferred replies | must be 0 |
 
 ### Memory ownership and alignment
@@ -100,6 +100,7 @@ typedef struct e9p_provider {
     int32_t (*open)(void *ctx, const e9p_node *n, uint8_t mode);
     void    (*clunk)(void *ctx, const e9p_node *n);
     int32_t (*truncate)(void *ctx, const e9p_node *n, uint64_t length); /* optional */
+    uint64_t (*length)(void *ctx, const e9p_node *n);                   /* optional */
 } e9p_provider;
 ```
 
@@ -115,6 +116,11 @@ typedef struct e9p_provider {
   providers valid) runs for a length-only `Twstat`, which is how Linux sends
   `open(O_TRUNC)`. The core has checked that the node is a file with the
   other-write bit. NULL: length 0 is a no-op, other lengths are refused.
+- `length` (optional, appended after `truncate`; NULL keeps the earlier
+  behaviour of reporting 0) supplies the length shown by `Tstat` and by
+  directory entries for file nodes. Directories always report 0. It must be
+  cheap, must not fail and must not block. What the number has to mean for
+  each kind of resource is in semantics.md, "Resource kinds and length".
 - Directories are never passed to `read` or `write`.
 
 ### Nodes, identity and qid (implemented)
@@ -144,7 +150,7 @@ allocated once in `e9p_tcp_create`.
 
 | Function | Purpose |
 |---|---|
-| `e9p_tcp_config_default(&cfg)` | safe defaults (127.0.0.1:5640, msize 8192, 32 fids, 1 connection) |
+| `e9p_tcp_config_default(&cfg)` | safe defaults (127.0.0.1:5640, msize 8192, 64 fids, 1 connection) |
 | `e9p_tcp_create(&cfg, &err)` | listen socket + per-connection sessions and buffers |
 | `e9p_tcp_run_once(srv, ms)` / `e9p_tcp_run(srv)` | serve; `e9p_tcp_stop` is async-signal-safe |
 | `e9p_tcp_stats_get(srv, &st)` | counters: accepted, rejected, evicted, frames, drops, timeouts, partial sends, peak fids |
@@ -198,6 +204,12 @@ rewriting callers:
   layout beyond `e9p_msg`.
 
 ## Change log
+- 2026-12-13 (P1): `e9p_provider.length` appended (optional). `Tstat` and
+  directory entries report it. No existing signature changed.
+- 2026-12-13 (P2): recommended `max_fids` is 64 (32 = reduced profile). The
+  POSIX transport default changed from 32 to 64.
+- 2026-12-13 (P3): `e9p_tcp_config.user_timeout_ms` (`TCP_USER_TIMEOUT`) added;
+  server log lines carry an epoch-millisecond prefix.
 - 2026-12-13 (issue #2): `e9p_provider.truncate` appended (optional); core accepts
   a length-only `Twstat` (Linux `open(O_TRUNC)`). POSIX transport added in
   `e9p_tcp.h`. No existing signature changed.

@@ -38,9 +38,44 @@ becomes `ESERVERFAULT`. The table is in `e9p_core.c` (`err_text`).
 | Twrite | Calls provider `write` with the client's data. Zero-length writes are delivered. A provider result above `count` becomes `i/o error` | Spec read(9P) |
 | Tclunk | Releases the fid; calls provider `clunk` if it had been opened | |
 | Tremove | Releases the fid (clunk semantics) and then replies Rerror `permission denied` | Spec remove(9P): the fid is clunked even when removal fails |
-| Tstat | Builds stat from the node: `length` 0, `atime`/`mtime` 0, `qid.version` 0, uid/gid/muid = provider `owner`, root is named `/` | |
+| Tstat | Builds stat from the node: `length` from the provider's optional `length` callback (0 for directories and when the callback is absent), `atime`/`mtime` 0, `qid.version` 0, uid/gid/muid = provider `owner`, root is named `/` | |
 | Twstat | Accepted if every field is "don't touch" (all ones / empty string). Also accepted: only `length` set, optionally with `atime`/`mtime`, on a file with the other-write bit: the provider's optional `truncate(length)` runs (error codes pass through); without it length 0 is a no-op and other lengths give `wstat prohibited`. Directories: `wstat prohibited`; read-only files: `permission denied`. Anything else, including times alone: `wstat prohibited` | v9fs `fsync` sends the blank wstat (`v9fs_file_fsync`, `v9fs_blank_wstat`). `open(O_TRUNC)` and `truncate(2)` arrive as the length-only form (**measured**, kernel 6.12.113, linux-mount.md) |
 | Tflush | Rflush immediately: nothing is ever pending in this release | Reserved for #4, see interfaces.md |
+
+## Resource kinds and length
+
+The core cannot tell what a node means, so the provider has to report a length
+that is true for the kind of resource it exposes. The Linux client uses the
+length it gets from `stat` for `O_APPEND` (writes land at that offset), for
+`tail` (seeks from the end and detects "truncation"), for `cp`/`mmap` and for
+`ls -l`. With `cache=none` it re-reads it on every `stat`, so a changing value
+is seen at once. All of this was measured (docs/linux-mount.md, section 8).
+
+| Kind | Example | What `length` must be | What the client does |
+|---|---|---|---|
+| **Finite content** | `version`, `pattern`, `scratch` | Exactly the number of bytes a read from offset 0 returns before end of file, at that moment | `cat`, `cp`, `tail -n/-c`, `mmap` correct. `scratch` also supports `>>`, `truncate`, and `tail -f` shows appended lines once each |
+| **Instantaneous state** | `led`, `button`, `status` | A FIXED width, equal to the bytes every read returns (format the value to constant width). If no constant width exists, report 0 | `cat` always right. `tail -f` prints the first value and then shows nothing: a changed value of the same size is invisible to it (measured) |
+| **Event stream** (future, issue #4) | `events` | 0, with blocking reads | Not implemented. `tail -f` cannot follow a stream through the length either way |
+
+Rules for consistency between the four operations on one node:
+
+1. **stat and read.** For finite content, a read at offset >= `length` returns 0
+   bytes and a read below it returns data. If the content can change between
+   `stat` and `read`, either keep it fixed-width or report 0; a length that is
+   smaller than what a read returns makes some tools stop early, one that is
+   larger makes them read zeros or an error.
+2. **stat and write.** After a successful write of `n` bytes at `off`, `length`
+   is at least `off + n` (finite content). A refused write (error return)
+   changes neither the content nor the length. A write to state may leave the
+   length constant.
+3. **stat and truncate.** After a successful `truncate(L)`, finite content has
+   `length == L`; growing zero-fills. For state nodes `truncate(0)` is a no-op
+   and the length stays the fixed width; other lengths should be refused
+   (`-E9P_E_INVAL`). A refused truncate changes nothing.
+4. **Directories** report 0 and are never passed to the callbacks above.
+
+The core does not enforce these rules. The synthetic provider (`examples/synth.c`)
+follows them and the tests check it.
 
 ## Twalk in detail
 

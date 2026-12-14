@@ -14,7 +14,7 @@ Implemented in the POSIX transport: one thread and one `poll()` loop;
 `max_conns` (1 to 16) sessions, each with its own rx/tx buffers of `msize_max`;
 a bounded wait queue (`max_waiting`, `grace_ms`); a hook
 (`e9p_admit_fn`) that can return HOLD, REJECT or EVICT a given active
-connection; `TCP_KEEPIDLE/INTVL/CNT` on accepted sockets; a frame timeout
+connection; `TCP_KEEPIDLE/INTVL/CNT` on accepted sockets; optional `TCP_USER_TIMEOUT` (`user_timeout_ms`); a frame timeout
 (first byte to complete frame, default 5 s); a send timeout (reply not
 draining, default 10 s); no timeout between frames. A reply the socket cannot
 take is queued and the connection is not read again until it drains.
@@ -74,6 +74,24 @@ Read from `net/9p/trans_fd.c` and `client.c` (master, 2026-12-13):
   until the server answered or the connection closed.
 - Therefore the device will see a *new TCP connection and a new Tversion*
   after every recovery, never a resumed session.
+
+### Why keepalive alone is not enough (analysis, **not yet measured**)
+
+Keepalive probes only start on an *idle* connection. If the server has sent
+data that the peer never acknowledges (the reply of the last request, with
+the network lost right after it), the kernel retransmits instead, and
+`tcp_retries2` (default 15, the kernel documentation gives about 15 minutes)
+bounds that, not the keepalive settings. `TCP_USER_TIMEOUT` closes that gap on
+Linux; lwIP has no such option. `tests/netns_silent_loss.sh` is written to
+measure both cases with injected packet loss, and has **not been run**: it
+needs the owner's approval for `ip netns` and `tc`.
+
+Also: keepalive and `TCP_USER_TIMEOUT` are handled by the kernel's TCP, so
+they cannot detect a server *process* that is frozen while its socket stays
+up. The Linux client has no timeout either (measured, SIGSTOP), so a hung
+server blocks its users until it answers or the connection is closed. On the
+device that has to be prevented in the server (bounded provider callbacks, a
+watchdog), not detected from outside.
 
 ## 3. Stale connections and admission policy (proposal)
 

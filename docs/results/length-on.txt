@@ -1,0 +1,54 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T01:40:17Z
+git:    cf2127f
+phase:  length
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=4096
+server: /home/user/code/big-system/embedded-9p/build/plain/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1
+== mount
+PASS  mount
+127.0.0.1 /mnt/e9p 9p rw,relatime,access=any,msize=4096,trans=tcp,noextend,port=5640 0 0
+PASS  mount appears as 9p
+== reported sizes
+PASS  stat size version
+PASS  stat size status
+PASS  stat size pattern
+PASS  stat size led
+PASS  stat size sink
+PASS  stat size of a directory
+PASS  ls -l shows the size of version
+PASS  cat pattern md5 with real size
+PASS  cat version with real size
+PASS  wc -c version
+PASS  head -c 5 version
+== copy tools
+PASS  cp pattern md5
+PASS  cp version
+PASS  cp status is 62 bytes
+PASS  dd pattern md5
+INFO  mmap of a file (cache=none): b'embed'
+== finite mutable content: scratch
+PASS  size after write
+INFO  after one append: hi|more| (size 8)
+PASS  append lands at the end
+PASS  11 appends give 12 lines
+PASS  size follows appends
+PASS  size after ': >'
+INFO  truncate -s 3 of 'abcdef': content 'abc' size 3
+PASS  truncate shrinks
+PASS  truncate extends (zero filled)
+PASS  tail -n 2
+PASS  tail -c 4
+PASS  tail -n +3
+== tail -f on growing content (scratch, appended through the mount)
+INFO  tail -f scratch output: start|add1|add2|add3|add4|add5|
+PASS  tail -f shows start + 5 appends once each
+== tail -f on instantaneous state (same width, changes)
+INFO  button before: 0, after 3 toggles: 1
+INFO  tail -f button output: 0|  (the file changed three times)
+PASS  cat sees each state change at once (cache=none)
+INFO  tail -f status (5 s): up=00000014s conns=01 wait=00 fidpeak=004 frames=000000001507|
+INFO  tail -f version (4 s): embedded-9p synth 0|
+INFO  final status: up=00000023s conns=01 wait=00 fidpeak=004 frames=000000001532
+
+RESULT: 29 passed, 0 failed

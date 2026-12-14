@@ -1,0 +1,38 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T01:37:19Z
+git:    cf2127f
+phase:  recovery
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=4096
+server: /home/user/code/big-system/embedded-9p/build/plain/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1
+== mount
+PASS  mount
+127.0.0.1 /mnt/e9p 9p rw,relatime,access=any,msize=4096,trans=tcp,noextend,port=5640 0 0
+PASS  mount appears as 9p
+== disconnect and recovery
+-- A. server SIGKILL under a live mount (peer closed: FIN/RST)
+INFO  ls after SIGKILL: rc=2 after 7 ms: 'ls: cannot access '/mnt/e9p': Input/output error'
+INFO  cat after SIGKILL: rc=1 'cat: /mnt/e9p/version: Input/output error'
+INFO  plain umount worked after 72 ms
+PASS  stale mount removed
+PASS  server restarted
+PASS  remount after server crash
+PASS  read works after remount
+-- B. server frozen (SIGSTOP): TCP connection stays up, nothing answers
+INFO  cat still blocked after 8 s with the server frozen (no client-side timeout)
+INFO  blocked cat: pid=179698 state=D+
+INFO  SIGTERM does not remove the blocked cat after 3 s
+INFO  after SIGCONT the request finished in 3 ms, rc=143
+PASS  mount usable again after the server resumes
+-- C. server frozen, then killed: how fast do waiting clients learn it?
+INFO  blocked request failed 2 ms after the server died, rc=1: cat: /mnt/e9p/version: Connection reset by peer 
+PASS  stale mount removed
+PASS  server restarted
+-- D. client leaves with fids open: the server must reclaim them
+INFO  server log tail: [1797212254.052]   127.0.0.1:55184 T110 -> R111 (9 bytes)|[1797212254.052]   127.0.0.1:55184 T112 -> R113 (24 bytes)|[1797212254.125] close  127.0.0.1:55184 (closed), fids open 5, peak 5|
+PASS  server closed the abandoned connection (last event)
+-- E. orderly shutdown (SIGTERM) with an open fid
+INFO  stopping: accepted=3 rejected=0 evicted=0 frames=20 drops=0 timeouts=0 partial_sends=0 peak_fids=5 opens=3 clunks=2
+INFO  after shutdown: opens=3 clunks=3
+
+RESULT: 10 passed, 0 failed
