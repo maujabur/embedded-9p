@@ -1,0 +1,18 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T03:53:38Z   git: f467a54
+tcp_retries2=15 (host default; the namespaces inherit it)
+netns:  e9p-cli (10.99.0.1) <-veth-> e9p-srv (10.99.0.2), loss via tc netem; cap per wait: 100s
+== S1 client vanished, idle connection; server keepalive idle,interval,count = 5,2,3
+TCP   S1 before cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,3.936sec,0) | client=0 0  
+TCP   S1 3 s after cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,824ms,0) | client=0 0  
+TCP   S1 at detection: server[Recv-Q Send-Q ...]=| client=0 0  
+INFO  S1 server log at close: [1797220429.865] close  10.99.0.1:44796 (closed), fids open 1, peak 3
+RESULT S1 keepalive=5,2,3: server closed the connection after: 10015 ms (calculated idle+interval*count: 11 s)
+== S1 client vanished, idle connection; server keepalive idle,interval,count = 30,5,3
+TCP   S1 before cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,28sec,0) | client=0 0  
+TCP   S1 3 s after cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,25sec,0) | client=0 0  
+TCP   S1 at detection: server[Recv-Q Send-Q ...]=| client=0 0  
+INFO  S1 server log at close: [1797220477.837] close  10.99.0.1:46560 (closed), fids open 1, peak 3
+RESULT S1 keepalive=30,5,3: server closed the connection after: 46064 ms (calculated idle+interval*count: 45 s)
+== done

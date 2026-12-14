@@ -59,8 +59,8 @@ Read from `net/9p/trans_fd.c` and `client.c` (master, 2026-12-13):
 - The kernel TCP transport does not enable TCP keepalive: the string
   `KEEPALIVE` does not occur in `trans_fd.c`. If the device disappears, the
   client learns it only when its own transmissions time out at the TCP
-  level. **[unmeasured]**: no packet loss was injected in #2 (needs a network
-  namespace and `tc netem`, see linux-mount.md proposal P3).
+  level. **Measured (#2, netns):** with the network lost for good and a
+  request in flight, the request failed after 959.7 s (`tcp_retries2=15`).
 - A request in flight on a dead connection stays blocked until the
   transport reports an error. On error the client marks the connection
   `Disconnected` and fails outstanding requests (`trans_fd.c` sets
@@ -71,20 +71,25 @@ Read from `net/9p/trans_fd.c` and `client.c` (master, 2026-12-13):
   50 to 74 ms; a remount against a new server worked.
 - **Measured (#2):** the client has no timeout for a server that stays
   connected but silent. A frozen server left `cat` in uninterruptible sleep
-  until the server answered or the connection closed.
+  until the server answered or the connection closed. With keepalive on, the
+  frozen server's kernel kept answering the probes: nothing closed in 60 s
+  (measured, netns S5).
 - Therefore the device will see a *new TCP connection and a new Tversion*
   after every recovery, never a resumed session.
 
-### Why keepalive alone is not enough (analysis, **not yet measured**)
+### Why keepalive alone is not enough (measured on Linux, linux-mount.md section 9)
 
-Keepalive probes only start on an *idle* connection. If the server has sent
-data that the peer never acknowledges (the reply of the last request, with
-the network lost right after it), the kernel retransmits instead, and
-`tcp_retries2` (default 15, the kernel documentation gives about 15 minutes)
-bounds that, not the keepalive settings. `TCP_USER_TIMEOUT` closes that gap on
-Linux; lwIP has no such option. `tests/netns_silent_loss.sh` is written to
-measure both cases with injected packet loss, and has **not been run**: it
-needs the owner's approval for `ip netns` and `tc`.
+Keepalive probes only start on an *idle* connection. Measured with injected
+loss (Linux on both ends): an idle connection was closed by keepalive in 10 s
+(5,2,3) and 45 s (30,5,3), as calculated. When the server's last reply was
+never acknowledged, the kernel retransmitted instead and closed the connection
+only after 973.6 s (`tcp_retries2=15`); keepalive had no effect.
+`TCP_USER_TIMEOUT` brought that to 15.4 s (15000 ms) and 5.5 s (5000 ms), but
+did not shorten the client's wait, and it would turn an outage that heals by
+itself (a 60 s outage healed transparently without it) into a dead mount. The
+same Linux client waited 959.7 s before failing a request when the network
+was lost for good. lwIP has no `TCP_USER_TIMEOUT`, and none of these timings
+transfer to lwIP.
 
 Also: keepalive and `TCP_USER_TIMEOUT` are handled by the kernel's TCP, so
 they cannot detect a server *process* that is frozen while its socket stays

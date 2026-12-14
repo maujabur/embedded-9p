@@ -1,0 +1,11 @@
+listening on 10.99.0.2:5640 msize=4096 fids=64 conns=1 waiting=1 grace=3000ms
+admit  10.99.0.1:44796
+close  10.99.0.1:44796 (closed), fids open 1, peak 3
+stopping: accepted=1 rejected=0 evicted=0 frames=14 drops=0 timeouts=0 partial_sends=0 peak_fids=3 opens=1 clunks=1
+after shutdown: opens=1 clunks=1
+---- next server
+listening on 10.99.0.2:5640 msize=4096 fids=64 conns=1 waiting=1 grace=3000ms
+admit  10.99.0.1:46560
+close  10.99.0.1:46560 (closed), fids open 1, peak 3
+stopping: accepted=1 rejected=0 evicted=0 frames=14 drops=0 timeouts=0 partial_sends=0 peak_fids=3 opens=1 clunks=1
+after shutdown: opens=1 clunks=1

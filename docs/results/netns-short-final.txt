@@ -1,0 +1,51 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T03:48:49Z   git: f467a54
+tcp_retries2=15 (host default; the namespaces inherit it)
+netns:  e9p-cli (10.99.0.1) <-veth-> e9p-srv (10.99.0.2), loss via tc netem; cap per wait: 100s
+== S1 client vanished, idle connection; server keepalive idle,interval,count = 5,2,3
+TCP   S1 before cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,3.904sec,0) | client=0 0  
+TCP   S1 3 s after cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,816ms,0) | client=0 0  
+TCP   S1 at detection: server[Recv-Q Send-Q ...]=| client=0 0  
+INFO  S1 server log at close: [1797220140.841] close  10.99.0.1:48258 (closed), fids open 1, peak 3
+RESULT S1 keepalive=5,2,3: server closed the connection after: 10076 ms (calculated idle+interval*count: 11 s)
+== S1 client vanished, idle connection; server keepalive idle,interval,count = 30,5,3
+TCP   S1 before cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,28sec,0) | client=0 0  
+TCP   S1 3 s after cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,25sec,0) | client=0 0  
+TCP   S1 at detection: server[Recv-Q Send-Q ...]=| client=0 0  
+INFO  S1 server log at close: [1797220187.017] close  10.99.0.1:44492 (closed), fids open 1, peak 3
+RESULT S1 keepalive=30,5,3: server closed the connection after: 44459 ms (calculated idle+interval*count: 45 s)
+== S2 reply left unacked (server->client direction dropped); user-timeout=15000 ms
+TCP   S2 ut=15000 3 s after cut: server[Recv-Q Send-Q ...]=0 22  timer:(on,360ms,3) backoff:3 retrans:88 unacked:1 retrans:1/4 | client=0 26  timer:(on,236ms,3) backoff:3 retrans:104 unacked:1 retrans:1/4 
+TCP   S2 ut=15000 at detection: server[Recv-Q Send-Q ...]=| client=0 26  timer:(on,10sec,6) backoff:6 retrans:182 unacked:1 retrans:1/7 
+RESULT S2 user-timeout=15000: server closed the connection after: 15464 ms (cap 100 s)
+INFO  S2 server log at close: [1797220204.845] close  10.99.0.1:54956 (closed), fids open 2, peak 3
+INFO  S2 client request still pending at server close: yes
+RESULT S2 user-timeout=15000: pending client request ended 10874 ms after the network healed, rc=1 'cat: /mnt/e9p/version: Connection reset by peer '
+INFO  S2 next request on the same mount: rc=1 in 5 ms 'cat: /mnt/e9p/version: Connection reset by peer'
+INFO  S2 umount took 77 ms
+== S2 reply left unacked (server->client direction dropped); user-timeout=5000 ms
+TCP   S2 ut=5000 3 s after cut: server[Recv-Q Send-Q ...]=0 22  timer:(on,332ms,3) backoff:3 retrans:88 unacked:1 retrans:1/4 | client=0 26  timer:(on,232ms,3) backoff:3 retrans:104 unacked:1 retrans:1/4 
+TCP   S2 ut=5000 at detection: server[Recv-Q Send-Q ...]=| client=0 26  timer:(on,856ms,4) backoff:4 retrans:130 unacked:1 retrans:1/5 
+RESULT S2 user-timeout=5000: server closed the connection after: 5647 ms (cap 100 s)
+INFO  S2 server log at close: [1797220223.373] close  10.99.0.1:41922 (closed), fids open 2, peak 3
+INFO  S2 client request still pending at server close: yes
+RESULT S2 user-timeout=5000: pending client request ended 901 ms after the network healed, rc=1 'cat: /mnt/e9p/version: Connection reset by peer '
+INFO  S2 next request on the same mount: rc=1 in 4 ms 'cat: /mnt/e9p/version: Connection reset by peer'
+INFO  S2 umount took 61 ms
+== S3 server vanished for 10 s while a request is in flight, then the network heals
+TCP   S3 outage=10s 3 s in: server[Recv-Q Send-Q ...]=0 7  timer:(on,240ms,3) backoff:3 retrans:28 unacked:1 retrans:1/4 | client=0 26  timer:(on,280ms,3) backoff:3 retrans:104 unacked:1 retrans:1/4 
+TCP   S3 outage=10s at heal: server[Recv-Q Send-Q ...]=0 7  timer:(on,3.124sec,5) backoff:5 retrans:42 unacked:1 retrans:1/6 | client=0 26  timer:(on,3.092sec,5) backoff:5 retrans:156 unacked:1 retrans:1/6 
+RESULT S3 outage=10s: still blocked at heal; completed 3206 ms after the network healed, rc=0 out='embedded-9p synth 0 '
+== S3 server vanished for 60 s while a request is in flight, then the network heals
+TCP   S3 outage=60s 3 s in: server[Recv-Q Send-Q ...]=0 7  timer:(on,232ms,3) backoff:3 retrans:28 unacked:1 retrans:1/4 | client=0 26  timer:(on,256ms,3) backoff:3 retrans:104 unacked:1 retrans:1/4 
+TCP   S3 outage=60s at heal: server[Recv-Q Send-Q ...]=0 7  timer:(on,45sec,8) backoff:8 retrans:63 unacked:1 retrans:1/9 | client=0 26  timer:(on,19sec,8) backoff:7 retrans:234 unacked:1 retrans:1/9 
+RESULT S3 outage=60s: still blocked at heal; completed 20010 ms after the network healed, rc=0 out='embedded-9p synth 0 '
+== S4 idle mount, 20 s outage with no traffic, then heal
+RESULT S4: first request after the idle outage: rc=0 in 15 ms: 'embedded-9p synth 0'
+== S5 server frozen (SIGSTOP) for 60 s with TCP up and server keepalive on
+TCP   S5 3 s into the freeze: server[Recv-Q Send-Q ...]=26 0  timer:(keepalive,1.940sec,0) | client=0 0  
+TCP   S5 at end of freeze: server[Recv-Q Send-Q ...]=26 0  timer:(keepalive,1.124sec,0) | client=0 0  
+RESULT S5: request still blocked after 60 s; server-side close seen: 0
+RESULT S5: completed 4 ms after SIGCONT, rc=0
+== done

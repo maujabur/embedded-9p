@@ -1,0 +1,14 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T03:30:32Z   git: f467a54
+tcp_retries2=15 (host default; the namespaces inherit it)
+netns:  e9p-cli (10.99.0.1) <-veth-> e9p-srv (10.99.0.2), loss via tc netem; cap per wait: 100s
+== S6 network lost for good while a client request is in flight (client-side detection)
+TCP   S6 3 s after cut: server[Recv-Q Send-Q ...]=0 0  timer:(keepalive,776ms,0) | client=0 26  timer:(on,216ms,3) backoff:3 retrans:104 unacked:1 retrans:1/4 
+RESULT S6: server side (keepalive 5,2,3, nothing unacked on its side) closed after: 10097 ms
+TCP   S6 at client detection: server[Recv-Q Send-Q ...]=| client=
+RESULT S6: client request failed 959697 ms after the cut, rc=1: cat: /mnt/e9p/version: Connection reset by peer 
+INFO  S6 ls afterwards: rc=2 'ls: cannot access '/mnt/e9p': Connection reset by peer'
+INFO  S6 umount took 53 ms
+RESULT S6: remount + read after heal ok in 38 ms
+== done

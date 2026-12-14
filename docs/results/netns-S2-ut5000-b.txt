@@ -1,0 +1,15 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T03:48:29Z   git: f467a54
+tcp_retries2=15 (host default; the namespaces inherit it)
+netns:  e9p-cli (10.99.0.1) <-veth-> e9p-srv (10.99.0.2), loss via tc netem; cap per wait: 100s
+== S2 reply left unacked (server->client direction dropped); user-timeout=5000 ms
+TCP   S2 ut=5000 3 s after cut: server[Recv-Q Send-Q ...]=0 22  timer:(on,376ms,3) backoff:3 retrans:88 unacked:1 retrans:1/4 | client=0 26  timer:(on,240ms,3) backoff:3 retrans:104 unacked:1 retrans:1/4 
+TCP   S2 ut=5000 at detection: server[Recv-Q Send-Q ...]=| client=0 26  timer:(on,904ms,4) backoff:4 retrans:130 unacked:1 retrans:1/5 
+RESULT S2 user-timeout=5000: server closed the connection after: 5453 ms (cap 100 s)
+INFO  S2 server log at close: [1797220116.429] close  10.99.0.1:55458 (closed), fids open 2, peak 3
+INFO  S2 client request still pending at server close: yes
+RESULT S2 user-timeout=5000: pending client request ended 950 ms after the network healed, rc=1 'cat: /mnt/e9p/version: Connection reset by peer '
+INFO  S2 next request on the same mount: rc=1 in 10 ms 'cat: /mnt/e9p/version: Connection reset by peer'
+INFO  S2 umount took 64 ms
+== done

@@ -1,0 +1,11 @@
+== environment
+kernel: Linux 6.12.113+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.113-1 (2026-10-15) x86_64
+date:   2026-12-14T03:29:23Z   git: f467a54
+tcp_retries2=15 (host default; the namespaces inherit it)
+netns:  e9p-cli (10.99.0.1) <-veth-> e9p-srv (10.99.0.2), loss via tc netem; cap per wait: 100s
+== S5 server frozen (SIGSTOP) for 60 s with TCP up and server keepalive on
+TCP   S5 3 s into the freeze: server[Recv-Q Send-Q ...]=26 0  timer:(keepalive,1.924sec,0) | client=0 0  
+TCP   S5 at end of freeze: server[Recv-Q Send-Q ...]=26 0  timer:(keepalive,1.080sec,0) | client=0 0  
+RESULT S5: request still blocked after 60 s; server-side close seen: 0
+RESULT S5: completed 10 ms after SIGCONT, rc=0
+== done

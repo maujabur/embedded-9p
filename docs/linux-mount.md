@@ -70,7 +70,8 @@ MSIZE=4096 tests/mount_smoke.sh -p recovery   # kill/freeze/restart the server
 tests/mount_admission.sh                   # second mount vs. --conns 1
 MSIZE=4096 SERVER_ARGS="--msize 4096 --conns 1 --waiting 1" tests/mount_smoke.sh -p length
                                            # reported sizes, append, tail -f, cp (section 8)
-tests/netns_silent_loss.sh                 # silent loss: needs sudo ip netns / tc (section 9)
+tests/netns_silent_loss.sh                 # silent loss, about 40 min: sudo ip netns / tc (section 9)
+S2_UT="15000 5000" tests/netns_silent_loss.sh -s "S1 S2 S3 S4 S5"   # short cases, about 8 min
 ```
 
 Every write test runs only after `require_mounted` confirms a 9p mount, so a
@@ -240,26 +241,90 @@ Reading of the result:
 * Not tested: a state whose size changes between `stat` and `read` (the rules
   in semantics.md say to avoid it), and writers other than the mounting client.
 
-## 9. Silent network loss (P3): prepared, **not run**
+## 9. Silent network loss (P3), measured with netns + netem
 
-`tests/netns_silent_loss.sh` builds two throw-away network namespaces joined by
-a veth pair, runs the server in one and `mount` in the other, and injects loss
-with `tc netem`. The host's interfaces, routes, firewall and sysctls are not
-touched; both namespaces are removed on exit (also on Ctrl-C or failure), a
-normal `umount` comes first, and the script refuses to start if the
-namespaces, the mount point or the port already exist. Scenarios: S1 client
-vanished (idle), S2 reply left unacked (with and without `TCP_USER_TIMEOUT`),
-S3 server vanished with a request in flight (outages of 10 s and 60 s, then
-heal), S4 idle outage, S5 server frozen with TCP up.
+All values **M**, kernel 6.12.113, Linux on both ends (server in one network
+namespace, kernel 9p client in another, joined by a veth pair; `tc netem loss
+100%` on the veth ends inside the namespaces). Host sysctls unchanged:
+`tcp_retries2=15`, `tcp_keepalive_time=7200` (the server sets per-socket
+keepalive). msize 4096, `--conns 1`. Script: `tests/netns_silent_loss.sh`, raw
+output `results/netns-*.txt`. **These are Linux-to-Linux numbers. They say
+nothing about lwIP**, whose TCP has its own retransmission and keepalive
+implementation and no `TCP_USER_TIMEOUT`.
 
-It needs `sudo` for `ip netns`, `ip link`, `tc`, `mount`, `umount`, so it
-waits for the owner's approval. No timing from it is claimed anywhere in
-this repository. The only related analysis is in transport.md ("Why keepalive
-alone is not enough") and it is labelled as such.
+How each layer was observed:
 
+* *Transport (TCP)*: `ss -tnoi` snapshots in each namespace show which timer is
+  running (`keepalive` vs. retransmission `on`), backoff and unacked data. These
+  explain the mechanism; they are not separate timestamps.
+* *Application, server*: the time of the transport's `close` log line (epoch
+  ms) minus the time of the cut. The transport's `poll()` wakes on the socket
+  error, so this is the moment the server *acts*.
+* *Application, client*: the time a blocked `cat` returns.
+* *Resources*: the server's `fids open`, `opens`, `clunks` counters.
+* *Recovery*: what the next request, `umount` and `mount` do.
+
+### Results
+
+| # | Situation | Transport mechanism (ss) | Server detects and closes | Client |
+|---|---|---|---|---|
+| S1 | Client gone, connection idle (Send-Q 0); keepalive 5,2,3 | keepalive probes | **10.0 to 10.1 s** (3 runs; calc 11 s from the last traffic, about 1 s before the cut) | n/a |
+| S1 | same, keepalive 30,5,3 | keepalive probes | **44.5 to 46.1 s** (3 runs; calc 45 s) | n/a |
+| S2 | Server's reply never acknowledged (server->client dropped), no `TCP_USER_TIMEOUT` | retransmission, backoff grows; keepalive does not run | **973.6 s** (16.2 min, `tcp_retries2=15`) | request failed (`Connection reset by peer`) about the same time |
+| S2 | same, `TCP_USER_TIMEOUT` 15000 ms | retransmission | **15.4 to 15.5 s** (3 runs) | still blocked; failed **10.8 to 10.9 s after the network healed** |
+| S2 | same, `TCP_USER_TIMEOUT` 5000 ms | retransmission | **5.45 to 5.65 s** (3 runs) | still blocked; failed **0.9 to 1.0 s after heal** |
+| S3 | Both directions lost 10 s with a request in flight, then healed; no keepalive | both sides retransmit | did not close | **completed normally 3.2 s after heal** (2 runs) |
+| S3 | same, 60 s | both sides retransmit, RTO about 45 s at heal | did not close | **completed normally 20.0 and 46.6 s after heal** (depends on where the heal falls in the backoff) |
+| S4 | Idle mount, 20 s outage, heal | nothing to send | did not close | next request normal, 4 to 16 ms |
+| S5 | Server process frozen 60 s (SIGSTOP), keepalive 5,2,3 | the kernel answers keepalive for the frozen process; request sits unread in Recv-Q (26 bytes) | **never** | blocked the whole 60 s; completed 4 to 10 ms after SIGCONT |
+| S6 | Both directions lost for good, request in flight, keepalive 5,2,3 | server: keepalive (its Send-Q was 0); client: retransmission | **10.1 s** | **request failed after 959.7 s** (16 min); `ls` then fails too |
+
+Resource release: in every case where the server closed the connection it
+reset the session at that moment. In the S1 release run the server printed
+`opens=1 clunks=1` *before* shutdown, i.e. the provider's `clunk` had already
+run when keepalive fired (`results/netns-S1-release-server.log`). `fids open`
+at close was 1 to 2 (attach fid plus a walked fid).
+
+Recovery of the Linux client: once the server has closed, the mount is dead.
+The next request fails at once (`Connection reset by peer`, 4 to 15 ms) as
+soon as packets flow; `umount` took 53 to 100 ms in every case; `mount` + read
+after the network was back took 38 ms (S6). There is no reconnection inside a
+mount. If the network never returns, the client waits for its own TCP
+(16 min, S6) unless the user unmounts (`umount -f -l` works without the
+server).
+
+### What `TCP_USER_TIMEOUT` did, measured
+
+* It is the only setting that shortened the **server's** detection when its own
+  data was unacknowledged: 973.6 s -> 15.4 s (15000) -> 5.5 s (5000).
+  Keepalive had no effect in that case (S2) because keepalive only runs on an
+  idle connection.
+* It did **not** shorten the **client's** wait during the outage. The client
+  learned of the server's close only when the network came back (its next
+  retransmission got an RST): 10.8 s and 0.9 s after heal, matching the
+  client's retransmission timer at that moment (10 s and 0.9 s in `ss`).
+* It is a trade-off, partly inferred: S3 shows that *without* a user timeout a
+  60 s outage with a request in flight healed transparently. With a 15 s user
+  timeout the server would have closed during that outage and the mount would
+  have needed a remount. That combination (both directions lost, user timeout
+  set) was not run; it follows from S2 and S3.
+* It cannot detect a frozen server (S5): the peer's kernel keeps ACKing.
+
+### Limitations of this measurement
+
+* Linux TCP on both ends, loopback-speed veth (RTT about 0.3 ms). Retransmission
+  timing depends on RTT; over Wi-Fi the numbers will differ.
+* 100 % loss only; no partial loss, delay or reordering.
+* One request in flight per case; one connection.
+* The client-side 959.7 s and the server-side 973.6 s are single runs.
+* `results/netns-S2-ut15000-ut5000-a.txt`: its client-side line for 5000 ms
+  is invalid (a marker file from the previous case was not removed; fixed in
+  the script). Its server-side times are valid.
+* The error text the client reported was `Connection reset by peer` in S2 and
+  S6; why S6 reports a reset rather than a timeout was not investigated.
 
 ## Proposals for 005 (status)
 
 * **P1 (reported length): done**, section 8.
 * **P2 (64 fids): done**, section 1; 32 stays available as the reduced profile.
-* **P3 (silent loss): script written, waiting for the owner's approval**, section 9.
+* **P3 (silent loss): measured**, section 9.

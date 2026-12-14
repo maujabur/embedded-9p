@@ -92,14 +92,37 @@ transport. This mission did not do it (it would be a substantial change).
 | Reconnection | None inside a mount. After any loss: stop users, `sudo umount /mnt/x` (normal first, `-f -l` only if it hangs), restart or reset the device, mount again |
 | Out of fids | The application gets `EMFILE`; the mount stays healthy |
 
-**Unmeasured, needs approval (docs/linux-mount.md, section 9):** how long the
-client and the server take to notice a network that silently drops packets
-(cable pulled, Wi-Fi gone). Analysis only: keepalive probes idle connections,
-while unacknowledged data is governed by TCP retransmission (about 15 minutes
-by default on Linux) and lwIP has no `TCP_USER_TIMEOUT`. Whether lwIP's own
-retransmission limits close the socket sooner is unverified. Keepalive and
-TCP settings cannot detect a frozen *task*: design the firmware so a provider
-callback cannot hang (bounded work, watchdog).
+### Silent network loss (Linux server and Linux client, netns + netem; linux-mount.md section 9)
+
+| Situation | Server closes the session | Linux client |
+|---|---|---|
+| Client gone, connection idle, keepalive 5,2,3 / 30,5,3 | 10 s / 45 s (as calculated) | n/a |
+| Server's reply unacknowledged, no user timeout | 973.6 s (retransmission; keepalive does not run) | fails about the same time |
+| same, `TCP_USER_TIMEOUT` 15 s / 5 s | 15.4 s / 5.5 s | still blocked; fails 10.8 s / 0.9 s after the network returns |
+| Outage 10 s / 60 s with a request in flight, no user timeout | does not close | request completes 3.2 s / 20 to 47 s after the network returns |
+| Server task frozen, TCP up | never (its kernel answers keepalive) | blocked until the task runs again |
+| Network lost for good, request in flight | 10 s (keepalive, nothing unacked) | request fails after 959.7 s |
+
+What carries over to the port and what does not:
+
+* **Linux client side (carries over, it is the same client):** no timeout of its
+  own; it waits for its TCP, 16 min with default sysctls, or until the user
+  unmounts. A server-side close reaches it only when packets flow again.
+  Recovery is always umount + mount (53 to 100 ms umount, 38 ms remount here).
+* **Server side (does NOT carry over):** the numbers above are Linux TCP.
+  lwIP's keepalive and retransmission limits must be measured on the device.
+  lwIP has no `TCP_USER_TIMEOUT`; if a bounded "reply never acknowledged"
+  detection is needed, it has to be built in the transport (for example a
+  send-progress timeout like `send_timeout_ms` in the POSIX transport, which
+  only covers a reply that cannot be *queued*, not one queued but unacked).
+  That is a design question for 005, not done here.
+* **Trade-off (measured on Linux):** a short detection time frees the single
+  connection slot sooner but turns an outage that would heal by itself into a
+  dead mount.
+* **Frozen task:** no TCP setting detects it on either side. Design the firmware
+  so a provider callback cannot hang (bounded work, watchdog).
+* Release of session resources happened at the moment of the close in every
+  measured case (provider `clunk` before shutdown).
 
 ## 6. Measured on the bench toolchain (no firmware built)
 
@@ -138,6 +161,15 @@ authorization to flash and to open the serial port; confirmation of the
 board's pin mapping and of the real flash/PSRAM sizes; how Wi-Fi credentials
 reach the device without entering the repository; a network path from the
 Linux host to the device (the mount test needs plain TCP to the device's port,
-no AP client isolation); approval for `tests/netns_silent_loss.sh`.
+no AP client isolation). For silent-loss tests against the device, the netns
+approach does not apply (the device is outside the host); options are a
+controllable access point or a Linux bridge/router between host and device
+with `tc netem`, which would be a new host network change needing approval.
+
+Bench procedures that worked and should be kept: scripts refuse to start on an
+existing mount, namespace or busy port; never write unless a 9p mount is
+confirmed; normal `umount` first; anything stopped with SIGSTOP must not share
+a process group with `sudo` (use `setsid`), because `sudo` suspends its whole
+process group when its child stops.
 
 Procedure to rerun everything on the host: docs/linux-mount.md.
