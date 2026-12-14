@@ -182,11 +182,21 @@ allocated once in `e9p_tcp_create`.
 | `e9p_tcp_config_default(&cfg)` | safe defaults (127.0.0.1:5640, msize 8192, 64 fids, 1 connection) |
 | `e9p_tcp_create(&cfg, &err)` | listen socket + per-connection sessions and buffers |
 | `e9p_tcp_run_once(srv, ms)` / `e9p_tcp_run(srv)` | serve; `e9p_tcp_stop` is async-signal-safe |
-| `e9p_tcp_stats_get(srv, &st)` | counters: accepted, rejected, evicted, frames, drops, timeouts, partial sends, peak fids |
+| `e9p_tcp_stats_get(srv, &st)` | counters: accepted, rejected, evicted, frames, drops, timeouts (all deadlines), setup timeouts, renegotiations, accept budget hits, socket option failures/refusals/degradations, partial sends, peak fids |
+| `e9p_tcp_sockopts_last(srv, &r)` | effective socket options of the most recently accepted connection (docs/transport.md section 5) |
 | `e9p_tcp_destroy(srv)` | resets every session (provider `clunk` runs) and closes sockets |
 
 Limits: `max_conns` 1 to 16, `max_waiting` 0 to 8, `msize_max`, `max_fids`.
 Admission hook: `e9p_admit_fn` (see transport.md section 3).
+
+Changed in M002 (recompile every consumer; no positional initializers of these
+structs): `e9p_tcp_config` gained `setup_timeout_ms` and
+`allow_degraded_sockopts`; `e9p_tcp_conn_info` gained `phase` and
+`setup_left_ms`; `e9p_tcp_stats` gained the counters listed above;
+`e9p_tcp_sockopts_last` and `E9P_TCP_ACCEPTS_PER_TURN` are new. Behavior: new
+connections now have a 10 s setup window by default (set 0 for the old
+behavior); a required socket option that fails now refuses the connection
+instead of being ignored.
 
 ## 3. Deferred replies (designed, not implemented)
 

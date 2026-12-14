@@ -15,9 +15,11 @@ Implemented in the POSIX transport: one thread and one `poll()` loop;
 a bounded wait queue (`max_waiting`, `grace_ms`); a hook
 (`e9p_admit_fn`) that can return HOLD, REJECT or EVICT a given active
 connection; `TCP_KEEPIDLE/INTVL/CNT` on accepted sockets; optional `TCP_USER_TIMEOUT` (`user_timeout_ms`); a frame timeout
-(first byte to complete frame, default 5 s); a send timeout (reply not
-draining, default 10 s); no timeout between frames. A reply the socket cannot
-take is queued and the connection is not read again until it drains.
+(first byte to complete frame, default 5 s); a setup window (admission to
+first successful Tattach, default 10 s, section 4); a send timeout (reply not
+draining, default 10 s); no timeout between frames of an established
+connection. A reply the socket cannot take is queued and the connection is not
+read again until it drains. Work per loop iteration is bounded (section 6).
 
 ## 1. Contract with `e9p_session_handle()`
 
@@ -49,8 +51,12 @@ Rules:
 - All calls for a session happen on one thread. Different connections
   (sessions) may run on different threads if the provider is thread-safe.
 - A partial frame must time out (suggested: a few seconds after the first
-  byte). Idle time between frames must NOT time out by default; a mount may
-  be quiet for hours.
+  byte). Idle time between frames of an ESTABLISHED connection must NOT time
+  out by default; a mount may be quiet for hours. A connection that has not
+  yet attached is different: it needs its own absolute deadline (section 4),
+  or one silent peer can hold a scarce slot forever (audit B03).
+- A deadline is checked BEFORE dispatching a frame, with a fresh clock, not
+  only by a periodic sweep (section 6).
 
 ## 2. What the Linux client does when things break
 
@@ -139,3 +145,115 @@ The core is unaware of connections. Whatever the policy, the transport must
 call `e9p_session_reset()` when it closes or evicts a connection; this is
 what returns provider resources (the `clunk` callback runs for every fid
 that was open). A session is not shared between connections.
+
+## 4. Connection lifecycle and the setup window (B03)
+
+```
+ admitted ──Tversion ok──▶ NEGOTIATED ──Tattach ok──▶ ESTABLISHED
+    NEW  ◀───────────── Tversion (any state: core resets the session)
+```
+
+| Phase | How the transport knows | Deadline that applies |
+|---|---|---|
+| NEW | admitted; core has no negotiated msize | setup window |
+| NEGOTIATED | `e9p_session_msize() != 0`, never attached | setup window |
+| ESTABLISHED | a Tattach succeeded (latched; stays even if every fid is later clunked) | none between frames |
+| partial frame (any phase) | first byte of a frame seen, frame incomplete | `frame_timeout_ms` |
+| reply queued (any phase) | send buffer not drained | `send_timeout_ms` |
+
+`setup_timeout_ms` (default 10000, 0 = off) is **absolute**: it starts at
+admission (the moment a slot is granted, not when the TCP connection was
+queued) and is never moved by received bytes, partial frames, valid frames or
+repeated Tversion. The only things that end it are a successful Tattach
+(ESTABLISHED) or the close of the connection. Consequences:
+
+- silent peer, version-only peer, a peer that repeats Tversion, and a peer that
+  trickles valid frames inside `frame_timeout_ms` are all closed at the same
+  instant (setup deadline, plus the tolerance in section 6);
+- a Tattach that completes after the deadline is not answered: the connection
+  is closed before dispatch;
+- renegotiation: a Tversion on an ESTABLISHED connection resets the session
+  (core semantics: all fids clunked) and returns the connection to NEW with a
+  fresh window starting at that Tversion. It is counted
+  (`stats.renegotiations`). Further Tversions before the next Tattach do not
+  restart it. The Linux client does not renegotiate on a live mount;
+- a slot freed by the deadline is available to a waiting connection at once
+  (admission runs in the same loop iteration);
+- `0` leaves a silent peer able to hold a slot indefinitely. Use only on a
+  trusted, isolated bench.
+
+Default rationale: 10 s is twice `frame_timeout_ms` and covers the two round
+trips (Tversion, Tattach) a Linux `mount` needs. It is a **configuration
+choice (unmeasured on Wi-Fi or ESP32)**: no mount handshake timing was
+measured for this value. Revisit with real device timing.
+
+Observability: `stats.setup_timeouts` (also counted in `timeouts`),
+`stats.renegotiations`; the admission hook receives `phase` and
+`setup_left_ms` for each active connection (e.g. to evict a never-established
+peer first); log lines `establish`, `renegotiation`, and the close reason
+`setup deadline expired`.
+
+## 5. Socket options (C04)
+
+Each accepted socket gets these options. The classification says what a
+failure means. A failed option is never ignored: it is counted, logged with
+errno, and the effective values are read back with `getsockopt` and available
+through `e9p_tcp_sockopts_last()` and the `sockopts ...` log line.
+
+| Option | Class | Applied when | If it fails (default policy) |
+|---|---|---|---|
+| `SO_KEEPALIVE`, `TCP_KEEPIDLE` | REQUIRED | `keepalive_idle_s != 0` | connection refused (counted in `sockopt_required_failed`, `sockopt_refused`, `rejected`) |
+| `TCP_KEEPINTVL`, `TCP_KEEPCNT` | REQUIRED | when > 0 | same |
+| `TCP_USER_TIMEOUT` | REQUIRED | `user_timeout_ms != 0` | same |
+| `TCP_NODELAY` | OPTIONAL | always | served; `sockopt_optional_failed`; only latency changes |
+| `SO_SNDBUF`, `SO_RCVBUF` | OPTIONAL | `sndbuf`/`rcvbuf` > 0 (test aid) | served; counted |
+
+`allow_degraded_sockopts = 1` serves the connection anyway when a REQUIRED
+option fails: it is counted in `sockopt_degraded`, a `DEGRADED` line is logged
+and the report shows what is really in force (for example the kernel default
+keepalive idle instead of 30 s). Degraded means the abandoned-peer detection
+described in section 3 is **weaker than configured**; the application decides
+whether that is acceptable. Not configuring keepalive or a user timeout makes
+those options non-required.
+
+Linux read-back reports `SO_SNDBUF`/`SO_RCVBUF` doubled. Config values
+above `INT_MAX` for the keepalive fields are rejected by `e9p_tcp_create`
+(`EINVAL`).
+
+**lwIP:** this document makes no claim about which of these options exist or
+behave the same on lwIP. They are unverified for the ESP-IDF version in use
+and must be checked on the target; a port should keep the same classification
+and report API so a missing option is visible instead of silent.
+
+## 6. Deadlines and fairness (C02, C03)
+
+**Frame and setup deadlines are enforced before dispatch.** Each loop
+iteration first closes every connection whose deadline has passed (before
+reading any input), and `conn_serve` re-checks with a fresh clock at the top
+of each frame and again immediately before `e9p_session_handle()`. A frame
+whose deadline passed while the loop was busy or sleeping is discarded with no
+callback and no reply. The clock is `CLOCK_MONOTONIC`.
+
+Tolerance, stated exactly:
+
+- A connection is judged late when the transport *observes* it: at the next
+  loop iteration, so detection is within `TICK_MS` (100 ms, the longest
+  `poll()` sleep while any timer is armed) plus whatever time the loop spent
+  elsewhere (other connections, provider callbacks). Provider callbacks are
+  synchronous and are not preempted: a slow callback delays every deadline.
+- The frame clock starts when the transport first *sees* a byte of the frame,
+  not when the kernel received it. If the first and the last bytes of a frame
+  are first seen in the same `recv()`, the frame cannot be judged late even if
+  it sat in the kernel queue. Bound this by keeping iterations short.
+- The deadline is not a hard real-time guarantee for hardware commands: a
+  command accepted just before its deadline is still executed at full speed.
+  Accepted is not confirmed physical execution.
+
+**Accept budget.** At most `E9P_TCP_ACCEPTS_PER_TURN` (4) `accept()` calls per
+`e9p_tcp_run_once()`, then established connections are served (up to 16
+frames each) and deadlines run. The remainder waits in the listen queue
+(`listen` backlog 8; the loop returns to it at once because the socket is
+still readable). Rounds cut by the budget are counted in
+`stats.accept_budget_hits`. Measured on loopback (host, ASan build): see the
+M002 report; the test asserts the bound and that an established session is
+answered within one iteration during a flood.

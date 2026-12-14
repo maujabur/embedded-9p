@@ -62,6 +62,8 @@ transport. This mission did not do it (it would be a substantial change).
 | `max_fids` | 64 recommended, 32 reduced profile | 64 gave 56 simultaneous opens, 32 gave 24 **M**. Cost 1052 B vs 540 B of session memory **calc** |
 | `max_conns` | 1 | all processes on one mount share one TCP connection **M**. A second mount is a second connection |
 | `max_waiting`, `grace_ms` | 1, 3000 | second mount refused after 3036 ms, first unaffected **M** |
+| `setup_timeout_ms` | 10000 (policy, not measured on Wi-Fi) | with one slot a silent peer would otherwise lock the server out (audit B03). Absolute, from admission to first Tattach; established idle connections are exempt. docs/transport.md section 4 |
+| Socket options | keepalive and `TCP_USER_TIMEOUT` REQUIRED when configured; failures counted, not ignored | docs/transport.md section 5. lwIP availability **unverified** |
 | Per connection RAM | about 9.0 KiB (4096 x 2 + 1052) **calc**, plus the handler stack | docs/memory.md |
 | Handler stack | 896 B frame on Xtensa **M** (about 1.1 KiB with callees, estimate) | unverified under ESP-IDF; give the task at least 2 KiB plus the provider's needs |
 

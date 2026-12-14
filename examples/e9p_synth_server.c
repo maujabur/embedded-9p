@@ -38,6 +38,8 @@ static void usage(const char *a0)
             "  --conns N          simultaneous connections (default 1)\n"
             "  --waiting N        connections held while full (default 1)\n"
             "  --grace-ms N       how long a waiting connection is held (3000)\n"
+            "  --setup-ms N       absolute budget from admission to the first Tattach (default 10000; 0 off)\n"
+            "  --degraded-sockopts serve a connection even if a REQUIRED socket option fails\n"
             "  --keepalive I,N,C  idle s, interval s, count (default 30,5,3; 0 off)\n"
             "  --user-timeout MS  TCP_USER_TIMEOUT: drop a peer that leaves data unacked (0 off)\n"
             "  --no-length        provider without the length callback (old behaviour)\n"
@@ -83,6 +85,11 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--grace-ms") && v) {
             cfg.grace_ms = (uint32_t)strtoul(v, NULL, 10);
             i++;
+        } else if (!strcmp(a, "--setup-ms") && v) {
+            cfg.setup_timeout_ms = (uint32_t)strtoul(v, NULL, 10);
+            i++;
+        } else if (!strcmp(a, "--degraded-sockopts")) {
+            cfg.allow_degraded_sockopts = 1;
         } else if (!strcmp(a, "--keepalive") && v) {
             unsigned x = 0, y = 0, z = 0;
             if (sscanf(v, "%u,%u,%u", &x, &y, &z) < 1) {
@@ -120,20 +127,28 @@ int main(int argc, char **argv)
     sa.sa_handler = on_usr1;
     sigaction(SIGUSR1, &sa, NULL);
     fprintf(stderr,
-            "listening on %s:%u msize=%u fids=%u conns=%u waiting=%u grace=%ums\n",
+            "listening on %s:%u server_max_msize=%u fids=%u conns=%u waiting=%u "
+            "grace=%ums setup=%ums frame_timeout=%ums\n",
             cfg.bind_addr, (unsigned)e9p_tcp_port(g_srv),
             (unsigned)cfg.msize_max, (unsigned)cfg.max_fids, cfg.max_conns,
-            cfg.max_waiting, (unsigned)cfg.grace_ms);
+            cfg.max_waiting, (unsigned)cfg.grace_ms,
+            (unsigned)cfg.setup_timeout_ms, (unsigned)cfg.frame_timeout_ms);
     e9p_tcp_run(g_srv);
     e9p_tcp_stats_get(g_srv, &st);
     fprintf(stderr,
             "stopping: accepted=%llu rejected=%llu evicted=%llu frames=%llu "
-            "drops=%llu timeouts=%llu partial_sends=%llu peak_fids=%u "
-            "opens=%llu clunks=%llu\n",
+            "drops=%llu timeouts=%llu setup_timeouts=%llu partial_sends=%llu "
+            "peak_fids=%u sockopt_failed(required=%llu optional=%llu "
+            "refused=%llu degraded=%llu) opens=%llu clunks=%llu\n",
             (unsigned long long)st.accepted, (unsigned long long)st.rejected,
             (unsigned long long)st.evicted, (unsigned long long)st.frames,
             (unsigned long long)st.drops, (unsigned long long)st.timeouts,
+            (unsigned long long)st.setup_timeouts,
             (unsigned long long)st.partial_sends, st.peak_fids,
+            (unsigned long long)st.sockopt_required_failed,
+            (unsigned long long)st.sockopt_optional_failed,
+            (unsigned long long)st.sockopt_refused,
+            (unsigned long long)st.sockopt_degraded,
             (unsigned long long)sy.opens, (unsigned long long)sy.clunks);
     e9p_tcp_destroy(g_srv);
     fprintf(stderr, "after shutdown: opens=%llu clunks=%llu\n",

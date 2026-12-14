@@ -823,6 +823,454 @@ static void test_shutdown_releases_fids(void)
     close(fd);
 }
 
+/* ======================================================================
+ * B03: setup window. Absolute budget from admission to the first Tattach.
+ * ====================================================================== */
+
+static long mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Pump until the server closes fd (EOF/RST). Data received is discarded.
+ * Returns elapsed ms since `t0`, or -1 if still open after max_ms. */
+static long wait_closed(env *e, int fd, long t0, int max_ms)
+{
+    uint8_t b[512];
+    while (mono_ms() - t0 < max_ms) {
+        struct pollfd p = {fd, POLLIN, 0};
+        e9p_tcp_run_once(e->srv, 0);
+        if (poll(&p, 1, 1) > 0) {
+            ssize_t k = recv(fd, b, sizeof b, 0);
+            if (k == 0 || (k < 0 && errno != EAGAIN && errno != EINTR))
+                return mono_ms() - t0;
+        }
+    }
+    return -1;
+}
+
+static void tweak_setup500(e9p_tcp_config *c)
+{
+    c->setup_timeout_ms = 500;
+    c->frame_timeout_ms = 400;
+}
+
+/* A peer that connects and says nothing is closed at the deadline. */
+static void test_setup_silent_peer(void)
+{
+    env e;
+    int fd;
+    long t0, el;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup500);
+    t0 = mono_ms();
+    fd = dial(&e);
+    el = wait_closed(&e, fd, t0, 3000);
+    CHECK(el >= 500 && el < 1500); /* deadline 500 ms + <= TICK_MS + slack */
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.timeouts == 1 && st.active == 0);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Version negotiated, then silence: the window is still running. */
+static void test_setup_version_only_peer(void)
+{
+    env e;
+    int fd;
+    long t0, el;
+    size_t n;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup500);
+    t0 = mono_ms();
+    fd = dial(&e);
+    n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+    CHECK(rpc(&e, fd, n) == 101);
+    el = wait_closed(&e, fd, t0, 3000);
+    CHECK(el >= 500 && el < 1500);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.active == 0);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Repeated Tversion never restarts the window. */
+static void test_setup_repeated_version(void)
+{
+    env e;
+    int fd, replies = 0;
+    long t0, el = -1;
+    size_t n;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup500);
+    t0 = mono_ms();
+    fd = dial(&e);
+    while (mono_ms() - t0 < 2500) {
+        n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+        if (rpc(&e, fd, n) != 101)
+            break;
+        replies++;
+        pump(&e, 100);
+    }
+    CHECK(replies >= 3); /* it was answered while the window ran */
+    el = wait_closed(&e, fd, t0, 2500);
+    CHECK(el >= 500 && el < 1500); /* not extended by the 100 ms cadence */
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.renegotiations == 0);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+static void tweak_setup_trickle(e9p_tcp_config *c)
+{
+    c->setup_timeout_ms = 1500;
+    c->frame_timeout_ms = 1000;
+}
+
+/* Valid frames delivered slowly (each completes inside its frame timeout)
+ * keep the frame timer happy forever but cannot extend the setup window. */
+static void test_setup_trickled_input(void)
+{
+    env e;
+    int fd, frames = 0;
+    long t0, el;
+    size_t n;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup_trickle);
+    t0 = mono_ms();
+    fd = dial(&e);
+    for (;;) {
+        n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+        send_all(&e, fd, tx, 4);
+        pump(&e, 400);
+        send_all(&e, fd, tx + 4, n - 4);
+        if (recv_frame(&e, fd, rx, sizeof rx, 1000) <= 0)
+            break;
+        frames++;
+        if (mono_ms() - t0 > 4000)
+            break;
+    }
+    el = mono_ms() - t0;
+    CHECK(frames >= 2 && frames <= 4);
+    CHECK(el >= 1500 && el < 2600);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.timeouts == 1); /* not a frame timeout */
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Legitimate attach inside the window; then idle far beyond it. */
+static void test_setup_attach_then_idle(void)
+{
+    env e;
+    int fd;
+    size_t n;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup500);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    pump(&e, 1700); /* > 3 x setup window, > 4 x frame timeout */
+    n = mk(tx, 124, 3, "w", 1u);
+    CHECK(rpc(&e, fd, n) == 125);
+    /* Also after the attach fid is clunked: the session is still established
+     * (it did attach once) and idle is legitimate. */
+    n = mk(tx, 120, 4, "w", 1u);
+    CHECK(rpc(&e, fd, n) == 121);
+    pump(&e, 1200);
+    n = mk(tx, 110, 5, "wwh", 1u, 2u, 0); /* fid 1 is gone: an Rerror, alive */
+    CHECK(rpc(&e, fd, n) == 107);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 0 && st.timeouts == 0 && st.active == 1);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* A Tversion on an established connection is a renegotiation: the session is
+ * reset, and a fresh absolute window applies until the next Tattach. */
+static void test_setup_renegotiation(void)
+{
+    env e;
+    int fd;
+    long t0, el;
+    size_t n;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup500);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    pump(&e, 700); /* past the original window: established, so alive */
+    n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+    CHECK(rpc(&e, fd, n) == 101);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.renegotiations == 1);
+    /* attach inside the new window restores the established state */
+    n = mk(tx, 104, 1, "wwss", 1u, NOFID, "nobody", "");
+    CHECK(rpc(&e, fd, n) == 105);
+    pump(&e, 700);
+    n = mk(tx, 124, 3, "w", 1u);
+    CHECK(rpc(&e, fd, n) == 125);
+    /* renegotiate and then stay silent: the new window is bounded too */
+    n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+    t0 = mono_ms();
+    CHECK(rpc(&e, fd, n) == 101);
+    el = wait_closed(&e, fd, t0, 3000);
+    CHECK(el >= 450 && el < 1500);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.renegotiations == 2);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* A Tattach that arrives after the deadline is not answered: the connection
+ * is closed before dispatch (the loop was not running when time ran out). */
+static void test_setup_late_attach(void)
+{
+    env e;
+    int fd;
+    size_t n;
+    uint8_t b[8];
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup500);
+    fd = dial(&e);
+    n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+    CHECK(rpc(&e, fd, n) == 101);
+    usleep(650 * 1000); /* the server loop does not run: no sweep happens */
+    n = mk(tx, 104, 1, "wwss", 1u, NOFID, "nobody", "");
+    send_all(&e, fd, tx, n);
+    CHECK(recv_n(&e, fd, b, 1, 1000) == 0); /* closed, no Rattach */
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.active == 0);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+static void tweak_setup_slot(e9p_tcp_config *c)
+{
+    c->max_conns = 1;
+    c->max_waiting = 1;
+    c->grace_ms = 3000;
+    c->setup_timeout_ms = 500;
+}
+
+/* A silent peer cannot hold the only slot: it is reaped and the waiting
+ * client is promoted well inside its grace period. */
+static void test_setup_slot_recovery(void)
+{
+    env e;
+    int a, b;
+    long t0;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup_slot);
+    t0 = mono_ms();
+    a = dial(&e); /* silent */
+    b = dial(&e); /* waits for the slot */
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.active == 1 && st.waiting == 1);
+    CHECK(handshake(&e, b, 8192) == 0); /* only possible after a is reaped */
+    CHECK(mono_ms() - t0 >= 500 && mono_ms() - t0 < 1800);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.setup_timeouts == 1 && st.rejected == 0 && st.active == 1);
+    CHECK(wait_closed(&e, a, mono_ms(), 500) >= 0);
+    close(a);
+    close(b);
+    e9p_tcp_destroy(e.srv);
+}
+
+static void tweak_setup_off(e9p_tcp_config *c)
+{
+    c->setup_timeout_ms = 0;
+}
+
+/* 0 disables the window (documented as unsafe for untrusted networks). */
+static void test_setup_disabled(void)
+{
+    env e;
+    int fd;
+    e9p_tcp_stats st;
+    env_open(&e, tweak_setup_off);
+    fd = dial(&e);
+    CHECK(wait_closed(&e, fd, mono_ms(), 1200) == -1);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.timeouts == 0 && st.active == 1);
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* Observability: the admission hook sees the phase and the time left. */
+static e9p_tcp_phase g_seen_phase = (e9p_tcp_phase)99;
+static uint32_t g_seen_left = 12345;
+static e9p_admit watch_phase(void *user, const struct sockaddr *peer,
+                             socklen_t pl, uint32_t waited,
+                             const e9p_tcp_conn_info *act, unsigned n,
+                             int *slot)
+{
+    (void)user; (void)peer; (void)pl; (void)waited; (void)slot;
+    if (n) {
+        g_seen_phase = act[0].phase;
+        g_seen_left = act[0].setup_left_ms;
+    }
+    return E9P_ADMIT_HOLD;
+}
+
+static void tweak_phase(e9p_tcp_config *c)
+{
+    c->max_conns = 1;
+    c->max_waiting = 1;
+    c->grace_ms = 5000;
+    c->setup_timeout_ms = 4000;
+    c->admit = watch_phase;
+}
+
+static void test_setup_phases_visible(void)
+{
+    env e;
+    int a, b;
+    size_t n;
+    env_open(&e, tweak_phase);
+    a = dial(&e);
+    b = dial(&e); /* waiter: makes the hook run every iteration */
+    pump(&e, 20);
+    CHECK(g_seen_phase == E9P_PHASE_NEW);
+    CHECK(g_seen_left > 0 && g_seen_left <= 4000);
+    n = mk(tx, 100, 0xffff, "ws", 8192u, "9P2000");
+    CHECK(rpc(&e, a, n) == 101);
+    pump(&e, 20);
+    CHECK(g_seen_phase == E9P_PHASE_NEGOTIATED && g_seen_left > 0);
+    n = mk(tx, 104, 1, "wwss", 1u, NOFID, "nobody", "");
+    CHECK(rpc(&e, a, n) == 105);
+    pump(&e, 20);
+    CHECK(g_seen_phase == E9P_PHASE_ESTABLISHED && g_seen_left == 0);
+    close(a);
+    close(b);
+    e9p_tcp_destroy(e.srv);
+}
+
+/* ======================================================================
+ * C02: frame deadlines are enforced before dispatch.
+ * ====================================================================== */
+
+/* The tail of a frame arrives after its deadline while the server loop was
+ * not running. It must be discarded, not dispatched. */
+static void test_late_frame_not_dispatched(void)
+{
+    env e;
+    int fd, pass;
+    size_t n;
+    uint8_t b[8];
+    e9p_tcp_stats st;
+    for (pass = 0; pass < 2; pass++) { /* 0: on time (control), 1: late */
+        env_open(&e, NULL);            /* frame_timeout 400, setup 10 s */
+        fd = dial(&e);
+        CHECK(handshake(&e, fd, 8192) == 0);
+        n = mk(tx, 110, 2, "wwhss", 1u, 10u, 2, "gpio", "led");
+        CHECK(rpc(&e, fd, n) == 111);
+        n = mk(tx, 112, 3, "wb", 10u, 1);
+        CHECK(rpc(&e, fd, n) == 113);
+        n = mk(tx, 118, 4, "wqD", 10u, (uint64_t)0, "1", 1u);
+        send_all(&e, fd, tx, n - 1); /* all but the last byte */
+        pump(&e, 10);
+        CHECK(e.sy.writes == 0 && e.sy.led == 0);
+        if (pass == 1)
+            usleep(550 * 1000); /* > frame_timeout_ms, loop not running */
+        send_all(&e, fd, tx + n - 1, 1);
+        if (pass == 0) {
+            CHECK(recv_frame(&e, fd, rx, sizeof rx, 2000) > 0 && rx[4] == 119);
+            CHECK(e.sy.writes == 1 && e.sy.led == 1);
+        } else {
+            CHECK(recv_n(&e, fd, b, 1, 1000) == 0); /* closed, no Rwrite */
+            CHECK(e.sy.writes == 0 && e.sy.led == 0); /* no side effect */
+            e9p_tcp_stats_get(e.srv, &st);
+            CHECK(st.timeouts == 1 && st.setup_timeouts == 0);
+        }
+        close(fd);
+        e9p_tcp_destroy(e.srv);
+    }
+}
+
+/* ======================================================================
+ * C03: bounded accept work per loop iteration.
+ * ====================================================================== */
+
+static int dial_nb(env *e)
+{
+    struct sockaddr_in a;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(e9p_tcp_port(e->srv));
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    (void)connect(fd, (struct sockaddr *)&a, sizeof a); /* EINPROGRESS */
+    return fd;
+}
+
+static void tweak_flood(e9p_tcp_config *c)
+{
+    c->max_conns = 2;
+    c->max_waiting = 1;
+    c->grace_ms = 60000;     /* nothing expires during the test */
+    c->setup_timeout_ms = 0;
+    c->frame_timeout_ms = 0;
+}
+
+static void test_accept_budget_fairness(void)
+{
+    enum { ROUNDS = 40, PER_ROUND = 8, MAXFD = ROUNDS * PER_ROUND };
+    env e;
+    int a, i, r, nfd = 0, fds[MAXFD];
+    uint64_t prev = 0;
+    long worst = 0, t;
+    unsigned replies_in_one_round = 0, max_accept_work = 0;
+    e9p_tcp_stats st;
+    size_t n;
+    env_open(&e, tweak_flood);
+    a = dial(&e);
+    CHECK(handshake(&e, a, 8192) == 0);
+    e9p_tcp_stats_get(e.srv, &st);
+    prev = st.accepted + st.rejected + st.waiting;
+    for (r = 0; r < ROUNDS; r++) {
+        unsigned work;
+        for (i = 0; i < PER_ROUND; i++)
+            fds[nfd++] = dial_nb(&e);
+        usleep(2000); /* let the kernel finish the handshakes */
+        /* An established session sends a request in the middle of the flood
+         * and must get its reply from ONE loop iteration. */
+        n = mk(tx, 124, 3, "w", 1u);
+        send(a, tx, n, MSG_NOSIGNAL);
+        usleep(1000);
+        t = mono_ms();
+        e9p_tcp_run_once(e.srv, 0);
+        t = mono_ms() - t;
+        if (t > worst)
+            worst = t;
+        {
+            struct pollfd p = {a, POLLIN, 0};
+            if (poll(&p, 1, 0) > 0 && recv(a, rx, sizeof rx, 0) > 4 &&
+                rx[4] == 125)
+                replies_in_one_round++;
+        }
+        e9p_tcp_stats_get(e.srv, &st);
+        work = (unsigned)(st.accepted + st.rejected + st.waiting - prev);
+        prev = st.accepted + st.rejected + st.waiting;
+        if (work > max_accept_work)
+            max_accept_work = work;
+    }
+    CHECK(max_accept_work <= (unsigned)E9P_TCP_ACCEPTS_PER_TURN);
+    CHECK(max_accept_work >= 2); /* the flood really was being drained */
+    CHECK(replies_in_one_round == ROUNDS);
+    e9p_tcp_stats_get(e.srv, &st);
+    CHECK(st.accept_budget_hits > 0);
+    CHECK(worst < 100); /* measured worst iteration, ms (not a hard bound) */
+    printf("  accept flood: %d rounds, worst iteration %ld ms, max accepts "
+           "per iteration %u (budget %d), budget hits %llu\n",
+           ROUNDS, worst, max_accept_work, E9P_TCP_ACCEPTS_PER_TURN,
+           (unsigned long long)st.accept_budget_hits);
+    for (i = 0; i < nfd; i++)
+        close(fds[i]);
+    close(a);
+    e9p_tcp_destroy(e.srv);
+}
+
 int main(void)
 {
     test_basic_and_fragmentation();
@@ -839,6 +1287,18 @@ int main(void)
     test_empty_write();
     test_truncate_failure_preserves();
     test_shutdown_releases_fids();
+    test_setup_silent_peer();
+    test_setup_version_only_peer();
+    test_setup_repeated_version();
+    test_setup_trickled_input();
+    test_setup_attach_then_idle();
+    test_setup_renegotiation();
+    test_setup_late_attach();
+    test_setup_slot_recovery();
+    test_setup_disabled();
+    test_setup_phases_visible();
+    test_late_frame_not_dispatched();
+    test_accept_budget_fairness();
     printf("test_tcp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -27,8 +27,26 @@ extern "C" {
 
 #define E9P_TCP_MAX_CONNS 16u   /* hard upper bound for max_conns   */
 #define E9P_TCP_MAX_WAITING 8u  /* hard upper bound for max_waiting */
+/* Work bound per e9p_tcp_run_once(): at most this many accept() calls (and
+ * FRAMES_PER_TURN = 16 frames per ready connection), so a connection flood
+ * cannot starve established sessions, deadlines or the rest of the firmware. */
+#define E9P_TCP_ACCEPTS_PER_TURN 4
 
 typedef struct e9p_tcp_server e9p_tcp_server;
+
+/* Lifecycle of an admitted connection (docs/transport.md section 4).
+ *   NEW          TCP admitted, no successful Tversion yet
+ *   NEGOTIATED   version/msize agreed, no Tattach accepted yet
+ *   ESTABLISHED  a Tattach succeeded on this connection; it may then stay
+ *                idle for any time (a mount can be quiet for hours)
+ * Only NEW and NEGOTIATED are subject to `setup_timeout_ms`. A Tversion on an
+ * established connection resets the session (core semantics) and puts the
+ * connection back to NEW with a fresh, again absolute, setup window. */
+typedef enum e9p_tcp_phase {
+    E9P_PHASE_NEW = 0,
+    E9P_PHASE_NEGOTIATED,
+    E9P_PHASE_ESTABLISHED
+} e9p_tcp_phase;
 
 /* What the admission hook sees about each active connection. */
 typedef struct e9p_tcp_conn_info {
@@ -37,6 +55,8 @@ typedef struct e9p_tcp_conn_info {
     uint32_t age_ms;   /* time since admission                      */
     struct sockaddr_storage peer;
     socklen_t peer_len;
+    e9p_tcp_phase phase;   /* lets a policy evict a never-established peer first */
+    uint32_t setup_left_ms; /* time left in the setup window; 0 if none armed */
 } e9p_tcp_conn_info;
 
 typedef enum e9p_admit {
@@ -64,6 +84,12 @@ typedef struct e9p_tcp_config {
     unsigned max_waiting;   /* 0..E9P_TCP_MAX_WAITING                     */
     uint32_t grace_ms;      /* how long a waiting connection is held      */
     uint32_t frame_timeout_ms; /* partial frame: first byte to last; 0=off */
+    /* ABSOLUTE budget from admission until the first Tattach succeeds
+     * (silent peer, version-only peer, trickling or repeated Tversion all
+     * count against the same budget; nothing extends it). 0 = off, which
+     * leaves a slot-holding silent peer possible: not for untrusted
+     * networks. Established idle connections are never subject to it. */
+    uint32_t setup_timeout_ms;
     uint32_t send_timeout_ms;  /* reply not draining; 0=off               */
     /* TCP keepalive on accepted sockets; idle 0 disables. */
     uint32_t keepalive_idle_s, keepalive_intvl_s, keepalive_cnt;
@@ -72,8 +98,17 @@ typedef struct e9p_tcp_config {
      * data in flight the kernel retransmits for about 15 minutes instead.
      * 0 = system default. lwIP has no equivalent option. */
     uint32_t user_timeout_ms;
-    /* Test aid: shrink socket buffers (0 = system default). */
+    /* Test aid: shrink socket buffers (0 = system default). Optional. */
     int sndbuf, rcvbuf;
+    /* Socket option policy (docs/transport.md section 5). REQUIRED options
+     * are the ones that carry the liveness policy you configured: SO_KEEPALIVE
+     * and TCP_KEEP* when keepalive_idle_s != 0, TCP_USER_TIMEOUT when
+     * user_timeout_ms != 0. OPTIONAL ones are TCP_NODELAY, SO_SNDBUF and
+     * SO_RCVBUF. If a REQUIRED option cannot be set the connection is refused,
+     * unless allow_degraded_sockopts != 0, in which case it is served with the
+     * weaker policy and the degradation is counted, logged and reported.
+     * Failure of an OPTIONAL option is always counted and logged only. */
+    int allow_degraded_sockopts;
     e9p_admit_fn admit;     /* optional */
     void *admit_user;
     FILE *log;              /* NULL = silent */
@@ -88,17 +123,38 @@ typedef struct e9p_tcp_stats {
     uint64_t frames;        /* requests handled                           */
     uint64_t bytes_rx, bytes_tx;
     uint64_t drops;         /* core returned E9P_DROP or bad framing      */
-    uint64_t timeouts;      /* frame or send timeouts                     */
+    uint64_t timeouts;      /* every deadline closure (frame, send, setup) */
+    uint64_t setup_timeouts; /* subset of timeouts: setup window expired   */
+    uint64_t renegotiations; /* Tversion on an established connection      */
+    uint64_t accept_budget_hits; /* accept rounds cut at ACCEPTS_PER_TURN  */
+    uint64_t sockopt_required_failed; /* REQUIRED options that failed (each) */
+    uint64_t sockopt_optional_failed; /* OPTIONAL options that failed (each) */
+    uint64_t sockopt_refused;  /* connections refused for a REQUIRED failure */
+    uint64_t sockopt_degraded; /* connections served degraded (opt-in)       */
     uint64_t partial_sends; /* replies that needed more than one send()   */
     unsigned active, waiting;
     unsigned peak_active;
     unsigned peak_fids;     /* highest fid count seen on any session      */
 } e9p_tcp_stats;
 
+/* What the kernel reports for the most recently accepted connection after
+ * the options were applied (read back with getsockopt, so it shows the
+ * EFFECTIVE value, not the requested one). -1 = could not be read. Linux
+ * reports SO_SNDBUF/SO_RCVBUF doubled. Nothing here is claimed for lwIP. */
+typedef struct e9p_tcp_sockopt_report {
+    int nodelay, keepalive;
+    int keepidle_s, keepintvl_s, keepcnt;
+    int user_timeout_ms;
+    int sndbuf, rcvbuf;
+    unsigned required_failed, optional_failed; /* options that failed here */
+    int degraded;                              /* served with a weaker policy */
+} e9p_tcp_sockopt_report;
+
 /* Fill with safe defaults: 127.0.0.1:5640, msize 8192, 64 fids (32 is the
  * reduced profile), 1 connection,
- * 1 waiting, 3 s grace, 5 s frame timeout, 10 s send timeout, keepalive
- * 30/5/3. The caller sets `provider`. */
+ * 1 waiting, 3 s grace, 5 s frame timeout, 10 s setup timeout, 10 s send
+ * timeout, keepalive 30/5/3, strict socket options. The caller sets
+ * `provider`. */
 void e9p_tcp_config_default(e9p_tcp_config *cfg);
 
 /* Create the listening socket and all per-connection storage. Returns NULL
@@ -120,6 +176,11 @@ void e9p_tcp_run(e9p_tcp_server *srv);
 void e9p_tcp_stop(e9p_tcp_server *srv);
 
 void e9p_tcp_stats_get(const e9p_tcp_server *srv, e9p_tcp_stats *out);
+
+/* Effective socket options of the most recently accepted connection that was not refused. Returns
+ * 0, or -1 if no connection has been admitted yet. */
+int e9p_tcp_sockopts_last(const e9p_tcp_server *srv,
+                          e9p_tcp_sockopt_report *out);
 
 /* Reset every session (providers see clunk) and close every socket. */
 void e9p_tcp_destroy(e9p_tcp_server *srv);
