@@ -42,7 +42,7 @@ if [ "$STUB_MODE" = 1 ] && [ -n "${E9P_STUB_PREBUILT:-}" ]; then   # tests only:
 else
   make -C "$ROOT" BUILD="$OUT/bin" CFLAGS="-O2 -g" server >"$OUT/build.log" 2>&1 || { echo "ABORT: build failed ($OUT/build.log)"; exit 1; }
 fi
-SERVER_SHA=$(sha256sum "$BIN" | cut -d' ' -f1)
+SERVER_SHA=$(sha256_file "$BIN") || { echo "ABORT: cannot compute a valid sha256 of $BIN"; exit 1; }
 LOG=$OUT/server.log
 ok()  { pass=$((pass+1)); say "PASS  $1"; }
 bad() { fail=$((fail+1)); say "FAIL  $1${2:+  [$2]}"; }
@@ -57,7 +57,7 @@ teardown() {
   cleanup_mounts || rc=1
   if [ -n "$SREF" ]; then
     reap_child "$SREF" 3 || rc=1
-    child_alive "$SREF" || wait "$SPID" 2>/dev/null
+    collect_child "$SPID"
   fi
   release_dirs || rc=1
   TD_RC=$rc

@@ -252,6 +252,231 @@ want "mount_admission: the SECOND mount point busy -> exit 1" "$rc" 1
 [[ $out == *"/mnt/e9p2 is already a mount point"* ]] && t_ok || t_bad "second point message: $out"
 want "mount_admission: second point busy: no sudo call" "$(wc -l < "$SUDO_LOG")" 0
 
+# ======================================================================
+# M002-E: counterexamples of the independent review M002-D-R (R1, R2).
+# Each one reproduces what the reviewer did, on doubles: no sudo, no mount.
+# ======================================================================
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0
+KLOG=$T/kill.log; CNT=$T/cnt; SAYLOG=$T/say.log
+
+# ---- R1-a. a descendant is attributed only while the PARENT identity holds
+: > "$KLOG"
+out=$(
+  proc_start() { case $1 in 111) echo 222;; 333) echo 444;; esac; }   # pid 111 is now another process
+  descendant_refs() { echo 333:444; }
+  kill() { echo "kill $*" >> "$KLOG"; }
+  sleep() { :; }
+  reap_child 111:100 1 >/dev/null; echo "rc=$? owned=${DESC_OF[111:100]:-none}")
+want "foreign parent identity: no signal to anyone (CONT/TERM/KILL)" "$(wc -l < "$KLOG")" 0
+want "foreign parent identity: nothing attributed, nothing to report" "$out" "rc=0 owned=none"
+
+: > "$KLOG"; echo 0 > "$CNT"
+out=$(
+  # the parent is the recorded process when the list is read, another one afterwards
+  proc_start() { local n
+    case $1 in 111) n=$(cat "$CNT"); echo $((n + 1)) > "$CNT"; [ "$n" -lt 1 ] && echo 100 || echo 222;; 333) echo 444;; esac; }
+  descendant_refs() { echo 333:444; }
+  kill() { echo "kill $*" >> "$KLOG"; }
+  sleep() { :; }
+  reap_child 111:100 1 >/dev/null; echo "rc=$? owned=${DESC_OF[111:100]:-none}")
+want "parent changed while its descendants were listed: nothing attributed, nothing signalled" "$out/$(wc -l < "$KLOG")" "rc=0 owned=none/0"
+
+# owned references are kept until confirmed gone, and used by identity
+: > "$KLOG"
+out=$(
+  proc_start() { case $1 in 111) echo 100;; 333) echo 444;; esac; }
+  descendant_refs() { echo 333:444; }
+  kill() { echo "kill $*" >> "$KLOG"; }
+  sleep() { :; }
+  say() { echo "$*" >> "$SAYLOG"; }
+  reap_child 111:100 1; r1=$?
+  k1=$(grep -c 'kill -TERM 333' "$KLOG"); o1=${DESC_OF[111:100]:-none}
+  # the parent is replaced by another process; our descendant ref is still the same process
+  : > "$KLOG"
+  proc_start() { case $1 in 111) echo 222;; 333) echo 444;; esac; }
+  reap_child 111:100 1; r2=$?
+  k2=$(grep -c 'kill -TERM 333' "$KLOG"); p2=$(grep -c ' 111' "$KLOG"); o2=${DESC_OF[111:100]:-none}
+  # now the descendant is gone for real
+  proc_start() { case $1 in 111) echo 222;; 333) echo 555;; esac; }
+  reap_child 111:100 1; r3=$?; o3=${DESC_OF[111:100]:-none}
+  echo "$r1 $k1 $o1 | $r2 $k2 $p2 $o2 | $r3 $o3")
+want "unkillable descendant: reported, kept; kept ref signalled by identity, foreign parent never; cleared once gone" "$out" "1 1 333:444 | 1 1 0 333:444 | 0 none"
+
+# a real process that survives the attempt stays tracked and is reaped by the next one
+out=$(
+  command sleep 60 & SP=$!
+  child_register R "$SP"; TRACKED=("$R")
+  kill() { :; }; sleep() { :; }; say() { :; }
+  reap_tracked 1; l1=$?; t1=${#TRACKED[@]}
+  unset -f kill sleep
+  reap_tracked 1; l2=$?; t2=${#TRACKED[@]}
+  child_alive "$R" && alive=alive || alive=gone
+  echo "$l1/$t1 $l2/$t2 $alive")
+want "reap_tracked keeps what it could not reap and succeeds on retry" "$out" "1/1 0/0 gone"
+
+# a command name with spaces and parentheses does not shift the start-time field
+cp /bin/sleep "$T/sp ) x"; "$T/sp ) x" 30 & SPX=$!
+child_register SPXREF "$SPX"
+expect=$(python3 -c "import sys; print(open('/proc/$SPX/stat').read().rsplit(') ',1)[1].split()[19])")
+want "start time is read after the last ')' of the comm field" "${SPXREF#*:}" "$expect"
+kill "$SPX"; { wait "$SPX"; } 2>/dev/null
+
+# ---- R1-b. directory ownership is by dev/inode
+reset_world; OWNED_DIRS=(); OWNED_DIR_ID=()
+D=$T/ownd
+acquire_dir "$D"; want "owned directory created" "$?" 0
+want "its identity is recorded" "$([ -n "${OWNED_DIR_ID[$D]:-}" ] && echo yes)" yes
+mv "$D" "$D.moved"; mkdir "$D"           # same path, another directory
+: > "$SUDO_LOG"
+release_dirs >/dev/null; want "a replaced directory is not removed (rc)" "$?" 1
+want "no rmdir was requested" "$(sudo_calls rmdir)" 0
+[ -d "$D" ] && [ -d "$D.moved" ] && t_ok || t_bad "evidence (both directories) must be preserved"
+want "the entry stays registered" "${#OWNED_DIRS[@]}" 1
+rmdir "$D"; ln -s "$T" "$D"              # replaced by a symlink to somewhere else
+release_dirs >/dev/null; want "a symlink in its place is not followed or removed" "$?" 1
+[ -L "$D" ] && t_ok || t_bad "symlink must remain"
+want "no rmdir for the symlink" "$(sudo_calls rmdir)" 0
+rm "$D"; mv "$D.moved" "$D"              # the original is back
+release_dirs >/dev/null; want "the original directory is removed" "$?" 0
+[ -e "$D" ] && t_bad "original directory not removed" || t_ok
+want "and it is no longer registered" "${#OWNED_DIRS[@]}/${#OWNED_DIR_ID[@]}" "0/0"
+acquire_dir "$D"; rmdir "$D"; : > "$SUDO_LOG"
+release_dirs >/dev/null; want "a directory that is already gone: nothing to do, no rmdir" "$?/$(sudo_calls rmdir)" "0/0"
+failing_rmdir() { [ "$1" = rmdir ] && return 1; "$ROOT/tests/stub_sudo.sh" "$@"; }
+acquire_dir "$D"
+SUDO=failing_rmdir release_dirs >/dev/null; want "rmdir failure is propagated" "$?" 1
+[ -d "$D" ] && t_ok || t_bad "directory should still exist"
+want "and the entry is kept for a later attempt" "${#OWNED_DIRS[@]}" 1
+liar_rmdir() { [ "$1" = rmdir ] && { rmdir "$2"; return 1; }; "$ROOT/tests/stub_sudo.sh" "$@"; }
+SUDO=liar_rmdir release_dirs >/dev/null; want "rmdir that reports failure although the directory vanished is not a clean removal" "$?" 1
+release_dirs >/dev/null; OWNED_DIRS=(); OWNED_DIR_ID=()
+
+# ---- R1-c. bounded waits for the reader
+mkdir -p "$T/wb"; OUT=$T/wb; : > "$SAYLOG"
+out=$(
+  BGPID=111; BGREF=111:100
+  wait_child_exit() { return 1; }; reap_child() { return 1; }
+  child_alive() { return 0; }
+  wait() { echo "wait $*" >> "$T/wait.log"; }
+  say() { echo "$*" >> "$SAYLOG"; }
+  : > "$T/wait.log"
+  wait_bg b 1; echo "rc=$? file=$(cat "$OUT/b.rc") waits=$(wc -l < "$T/wait.log")")
+want "reader that cannot be reaped: no unbounded wait, residue reported" "$out" "rc=1 file=residue waits=0"
+grep -q 'RESIDUE: reader' "$SAYLOG" && t_ok || t_bad "residue not reported"
+
+command sleep 30 & RP=$!
+: > "$KLOG"
+out=$(
+  BGPID=$RP; BGREF=""
+  kill() { echo "kill $*" >> "$KLOG"; builtin kill "$@"; }
+  wait() { echo "wait $*" >> "$T/wait.log"; }
+  say() { echo "$*" >> "$SAYLOG"; }
+  : > "$T/wait.log"
+  wait_bg b2 1; echo "rc=$? file=$(cat "$OUT/b2.rc") waits=$(wc -l < "$T/wait.log")")
+want "no recorded identity and the pid is alive: not waited for" "$out" "rc=1 file=residue waits=0"
+want "and nothing but a 0-signal was sent" "$(grep -vc -- ' -0 ' "$KLOG")" 0
+kill "$RP"; { wait "$RP"; } 2>/dev/null
+
+( exit 7 ) & XP=$!; sleep 0.3
+out=$(BGPID=$XP; BGREF=""; say() { :; }; wait_bg b3 1; echo "rc=$? file=$(cat "$OUT/b3.rc")")
+want "no recorded identity, pid gone: the status is collected" "$out" "rc=0 file=7"
+bash -c 'sleep 0.4; exit 3' & XP=$!; child_register XREF "$XP"
+BGPID=$XP; BGREF=$XREF; wait_bg b4 5; r4=$?   # main shell: only the shell that started a job can wait for it
+want "reader that ends by itself: status recorded" "rc=$r4 file=$(cat "$OUT/b4.rc") ref=${BGREF:-cleared}" "rc=0 file=3 ref=cleared"
+
+# ---- R1-d. uncertain cleanup is never reported as clean
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0; domount
+: > "$MOUNTINFO"                            # the mount is no longer listed ...
+out=$(mount_descendants() { return 2; }     # ... but whether something is below is unknown
+      say() { :; }; cleanup_mounts; echo "rc=$? registered=${#OWNED_ORDER[@]}")
+want "mount gone but descendants unreadable: not clean, still registered" "$out" "rc=1 registered=1"
+want "and no umount was issued" "$(sudo_calls umount)" 0
+cleanup_mounts; want "readable again and nothing there: the entry is dropped" "$?" 0
+
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0; domount
+out=$(timeout() { : > "$MOUNTINFO"; return 32; }   # the command failed but the table is empty
+      say() { :; }; release_mount "$MNT"; r=$?; echo "rc=$r anomalies=$CLEANUP_ANOMALIES registered=${#OWNED_ORDER[@]}")
+want "umount exits 32 but the mount is gone: failure propagated, no repeat" "$out" "rc=5 anomalies=1 registered=0"
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0; domount
+out=$(timeout() { : > "$MOUNTINFO"; return 32; }
+      say() { :; }; cleanup_mounts; echo "rc=$?")
+want "cleanup_mounts is not clean after such an anomaly" "$out" "rc=1"
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0; domount
+out=$(timeout() { : > "$MOUNTINFO"; return 124; }
+      say() { :; }; force_release_mount "$MNT"; echo "rc=$? anomalies=$CLEANUP_ANOMALIES")
+want "forced umount with a failing command and an empty table is an anomaly too" "$out" "rc=5 anomalies=1"
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0; domount
+release_mount "$MNT"; want "a plain successful release is still rc 0" "$?" 0
+want "with no anomaly" "$CLEANUP_ANOMALIES" 0
+
+# ---- R2-a. digests: valid and successful at capture and at check
+printf 'x' > "$T/digest-file"
+want "sha256_file of a file" "$(sha256_file "$T/digest-file")" "$(python3 -c "import hashlib;print(hashlib.sha256(b'x').hexdigest())")"
+for bogus in 'return 1' 'echo' 'echo zzz' 'echo 0123abcd  f' 'echo 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  f'; do
+  ( eval "sha256sum() { $bogus; }"; sha256_file "$T/digest-file" >/dev/null ); want "sha256_file rejects '$bogus'" "$?" 1
+done
+( sha256sum() { echo "$(printf 'a%.0s' $(seq 64))  f"; return 1; }; sha256_file "$T/digest-file" >/dev/null ); want "sha256_file rejects a failing sha256sum even if it printed a digest" "$?" 1
+mkdir -p "$T/rp/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/rp/bin/errno_probe"; chmod 755 "$T/rp/bin/errno_probe"
+rpout=$T/rp
+PROBE=$rpout/bin/errno_probe; PROBE_SHA=$(sha256_file "$PROBE")
+# shellcheck source=tests/lib_root_probe.sh
+. "$ROOT/tests/lib_root_probe.sh"
+guard() { ( OUT=$rpout; "$@" ); }
+reset_world; OWNED_MNT=(); OWNED_ORDER=(); CLEANUP_ANOMALIES=0; domount
+for op in "read $MNT/secret" "opendir $MNT/private" "open $MNT/version wronly"; do
+  # shellcheck disable=SC2086
+  guard root_probe_guard $op; want "guard approves '$op'" "$?" 0
+done
+guard root_probe_guard read "$MNT/scratch"; want "guard refuses an unlisted operation" "$?" 1
+guard root_probe_guard open "$MNT/version" wronly,creat; want "guard refuses the same path with other flags" "$?" 1
+guard bash -c ". '$ROOT/tests/lib_mount_owner.sh'; . '$ROOT/tests/lib_root_probe.sh'; PROBE=$PROBE PROBE_SHA='' OUT=$rpout MNT=$MNT; root_probe_guard read $MNT/secret" >/dev/null 2>&1
+want "(subshell sanity) a fresh shell without digest cannot approve" "$?" 1
+for ref in '' 'abc' 'NOTHEX'; do
+  ( PROBE_SHA=$ref; OUT=$rpout; root_probe_guard read "$MNT/secret"; rc=$?; [[ $GUARD_WHY == *"reference digest"* ]] && exit $rc; exit 99 ); want "no valid reference digest ('$ref') refuses before anything else" "$?" 1
+done
+( sha256sum() { return 1; }; OUT=$rpout; root_probe_guard read "$MNT/secret"; rc=$?; [[ $GUARD_WHY == *"cannot compute"* ]] && exit $rc; exit 99 )
+want "sha256sum failing at check time refuses" "$?" 1
+( sha256sum() { return 1; }; sha256_file "$PROBE" >/dev/null; ); want "(control) same failure with an empty reference would have matched" "$?" 1
+echo "101 100 0:2 / $MNT/secret rw - tmpfs tmpfs rw" >> "$MOUNTINFO"
+( OUT=$rpout; root_probe_guard read "$MNT/secret"; rc=$?; [[ $GUARD_WHY == *"below"* ]] && exit $rc; exit 99 )
+want "a mount covering the probed object refuses all three probes (read)" "$?" 1
+guard root_probe_guard opendir "$MNT/private"; want "(opendir)" "$?" 1
+guard root_probe_guard open "$MNT/version" wronly; want "(open wronly)" "$?" 1
+grep -v "/secret " "$MOUNTINFO" > "$MOUNTINFO.n"; mv "$MOUNTINFO.n" "$MOUNTINFO"
+guard root_probe_guard read "$MNT/secret"; want "the same guard approves again once nothing covers" "$?" 0
+( MOUNTINFO=$T/nope; OUT=$rpout; root_probe_guard read "$MNT/secret" ); want "unreadable mountinfo refuses" "$?" 1
+cleanup_mounts; reset_world; OWNED_MNT=(); OWNED_ORDER=()
+
+# ---- R2-b. a simulation must be explicitly inert
+LIBP=$ROOT/tests/lib_mount_owner.sh
+lib_in() { env -i PATH="$PATH" HOME="${HOME:-/}" "$@" bash -c ". '$LIBP'; echo STUB_MODE=\$STUB_MODE" 2>&1; }
+STUB=$ROOT/tests/stub_sudo.sh
+out=$(lib_in E9P_TEST_STUBS=1); rc=$?
+want "E9P_TEST_STUBS=1 alone (real sudo, real mountinfo): refused" "$rc" 2
+[[ $out == *"inert simulation"* ]] && [[ $out != *STUB_MODE=* ]] && t_ok || t_bad "message/exit: $out"
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB"); want "stub sudo but no fake mountinfo: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 MOUNTINFO="$T/mountinfo"); want "fake mountinfo but real sudo: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO=sudo MOUNTINFO="$T/mountinfo"); want "SUDO=sudo with a fake mountinfo: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO=/bin/true MOUNTINFO="$T/mountinfo"); want "some other executable as SUDO: refused" "$?" 2
+cp "$STUB" "$T/stub_sudo.sh"
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$T/stub_sudo.sh" MOUNTINFO="$T/mountinfo"); want "a copy named stub_sudo.sh elsewhere: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO=/proc/self/mountinfo); want "stub sudo with the real mountinfo: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO=/proc/1/mountinfo); want "any /proc table: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/no-such-dir/mountinfo"); want "fake table in a missing directory: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/mountinfo" PROBE_PREFIX=sudo); want "PROBE_PREFIX=sudo in a simulation: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/mountinfo" PROBE_GUARD=true); want "PROBE_GUARD from the environment in a simulation: refused" "$?" 2
+out=$(lib_in E9P_TEST_STUBS=1 SUDO="$STUB" MOUNTINFO="$T/mountinfo"); want "stub sudo + fake table: accepted (rc)" "$?" 0
+[[ $out == *STUB_MODE=1* ]] && t_ok || t_bad "accepted simulation must set STUB_MODE=1: $out"
+# the scripts: no real sudo is ever run when only E9P_TEST_STUBS=1 is set
+mkdir -p "$T/fakebin"; printf '#!/bin/sh\necho "REAL SUDO CALLED: $*" >> "%s/realsudo.log"\nexit 1\n' "$T" > "$T/fakebin/sudo"; chmod +x "$T/fakebin/sudo"
+: > "$T/realsudo.log"
+for scr in mount_smoke.sh mount_admission.sh; do
+  out=$(env -i PATH="$T/fakebin:$PATH" HOME="${HOME:-/}" E9P_TEST_STUBS=1 OUT="$T/never-$scr" "$ROOT/tests/$scr" 2>&1); want "$scr with only E9P_TEST_STUBS=1: exit 2" "$?" 2
+  [ -e "$T/never-$scr" ] && t_bad "$scr created its output directory" || t_ok
+done
+want "no sudo executable was run by either script" "$(wc -c < "$T/realsudo.log")" 0
+reset_world
+
 # port in use by someone else: abort, no cleanup effect, no sudo
 if [ -x "$BUILD/e9p_synth_server" ]; then
   reset_world

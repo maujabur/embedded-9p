@@ -43,6 +43,7 @@ case $PHASE in functional|recovery|length|m002) ;; *) echo "bad phase"; exit 2;;
 # SUDO and MOUNTINFO are test hooks, honoured only with E9P_TEST_STUBS=1
 # (tests/test_script_guards.sh); a real run refuses any other value.
 . "$ROOT/tests/lib_mount_owner.sh"
+. "$ROOT/tests/lib_root_probe.sh"
 . "$ROOT/tests/lib_msize.sh"
 . "$ROOT/tests/lib_errno_oracle.sh"
 . "$ROOT/tests/lib_env.sh"
@@ -84,8 +85,10 @@ else
 fi
 # The trusted digests are fixed HERE, immediately after the build, and are the
 # only references used later (record, root-probe guard). Nothing redefines them.
-SERVER_SHA=$(sha256sum "$BIN" | cut -d' ' -f1)
-PROBE_SHA=$(sha256sum "$PROBE" | cut -d' ' -f1)
+# A digest that cannot be computed (or is not 64 hex digits) aborts HERE, before
+# any privileged command: an empty reference must never "match" later.
+SERVER_SHA=$(sha256_file "$BIN") || { echo "ABORT: cannot compute a valid sha256 of $BIN"; exit 1; }
+PROBE_SHA=$(sha256_file "$PROBE") || { echo "ABORT: cannot compute a valid sha256 of $PROBE"; exit 1; }
 readonly SERVER_SHA PROBE_SHA
 
 say() { printf '%s\n' "$*" | tee -a "$OUT/results.txt"; }
@@ -119,7 +122,7 @@ start_server() {
 stop_server() { [ -n "$SREF" ] || return 0
                 local rc=0
                 reap_child "$SREF" 3 || rc=1
-                child_alive "$SREF" || wait "$SPID" 2>/dev/null
+                [ "$rc" = 0 ] && collect_child "$SPID"
                 [ "$rc" = 0 ] && { SREF=""; SPID=""; }
                 return "$rc"; }
 do_mount()  { acquire_mount "$MNT" "$SUDO" timeout -k 2 30 mount -t 9p 127.0.0.1 "$MNT" -o "$MOUNT_OPTS"; }
@@ -294,20 +297,7 @@ say "== permissions (as root: kernel allows, the SERVER must refuse)"
 # run_probe in lib_errno_oracle.sh): exact binary digest (fixed right after the
 # build), owner, mode, location, our mount identity and an allow-list of exactly
 # the three read-only operations.
-ROOT_ALLOWED=("read $MNT/secret" "opendir $MNT/private" "open $MNT/version wronly")
-root_probe_guard() {
-  local d allowed=0 a
-  GUARD_WHY=""
-  [ "${E9P_TEST_STUBS:-0}" = 1 ] || [ "$SUDO" = sudo ] || { GUARD_WHY="SUDO is not plain sudo"; return 1; }
-  _owned_still "$MNT" || { GUARD_WHY="mount: $PRE_WHY"; return 1; }
-  d=$(sha256sum "$PROBE" | cut -d' ' -f1)
-  [ "$d" = "$PROBE_SHA" ] || { GUARD_WHY="probe digest differs from the one taken after the build"; return 1; }
-  [ "$(stat -c %u "$PROBE")" = "$(id -u)" ] || { GUARD_WHY="probe not owned by the invoking user"; return 1; }
-  case $(stat -c %A "$PROBE") in ?????w*|????????w*) GUARD_WHY="probe is group/world writable"; return 1;; esac
-  case $PROBE in "$OUT"/bin/errno_probe) ;; *) GUARD_WHY="probe is not this run's own build"; return 1;; esac
-  for a in "${ROOT_ALLOWED[@]}"; do [ "$a" = "$*" ] && allowed=1; done
-  [ "$allowed" = 1 ] || { GUARD_WHY="operation '$*' is not one of the three approved read-only root probes"; return 1; }
-}
+# root_probe_guard: tests/lib_root_probe.sh
 root_expect() { # DESC STAGE ERRNO SPEC PROBE_ARGS...
   PROBE_PREFIX="$SUDO" PROBE_GUARD=root_probe_guard expect_errno "$@"
 }
@@ -558,7 +548,7 @@ umount_or_abort() { do_umount || { say "ABORT: cannot unmount our mount; stoppin
 # The server this script started, killed on purpose, only if it is still the
 # recorded process; then forget it so cleanup never signals a recycled pid.
 kill_server_9() { signal_child "$SREF" KILL; wait_child_exit "$SREF" 5 || say "RESIDUE: the server did not die after KILL"
-                  child_alive "$SREF" || { wait "$SPID" 2>/dev/null; SREF=""; SPID=""; }; }
+                  child_alive "$SREF" || { collect_child "$SPID"; SREF=""; SPID=""; }; }
 # A reader process of THIS script: the process IS cat (no wrapper shell), so the
 # recorded pid and start time are the reader's own and no descendant exists.
 bg_cat() { cat "$MNT/version" > "$OUT/$1.out" 2>&1 &
@@ -566,17 +556,7 @@ bg_cat() { cat "$MNT/version" > "$OUT/$1.out" 2>&1 &
            # A reader that already ended cannot be recorded; that is a result
            # (it did not block), not an error: wait_bg collects its status.
            if track_child "$BGPID"; then BGREF=$LAST_REF; else BGREF=""; fi; }
-# Waits (bounded) for the reader to end by itself; records rc and end time, or
-# reaps it and records that it had to be killed. Never an unbounded wait.
-wait_bg() { local stem=$1
-            if [ -z "$BGREF" ] || wait_child_exit "$BGREF" "${2:-10}"; then
-              wait "$BGPID"; echo $? > "$OUT/$stem.rc"; mono_ms > "$OUT/$stem.t"
-            else
-              reap_child "$BGREF" 3 || say "RESIDUE: reader $BGPID still alive"
-              echo killed > "$OUT/$stem.rc"; mono_ms > "$OUT/$stem.t"
-              wait "$BGPID" 2>/dev/null
-            fi
-            BGREF=""; }
+# wait_bg STEM [SECS]: tests/lib_mount_owner.sh (bounded; never waits for a reader it cannot show gone)
 
 say "-- A. server SIGKILL under a live mount (peer closed: FIN/RST)"
 require_mounted   # the initial mount, registered as ours
@@ -611,7 +591,7 @@ say "INFO  blocked reader: pid=$BGPID state=${state:-gone}"
 signal_child "$BGREF" TERM; sleep 3
 if child_alive "$BGREF"; then say "INFO  SIGTERM does not remove the blocked reader after 3 s"; else say "INFO  SIGTERM removed the blocked reader"; fi
 t1=$(mono_ms); signal_child "$SREF" CONT
-wait_bg b 10
+wait_bg b 10 || bad "reader b" "not confirmed gone"
 say "INFO  after SIGCONT the reader ended in $(( $(cat "$OUT/b.t" 2>/dev/null || mono_ms) - t1 )) ms, rc=$(cat "$OUT/b.rc" 2>/dev/null)"
 eq "mount usable again after the server resumes" "$(timeout -k 2 20 cat "$MNT/version")" "embedded-9p synth 0"
 umount_or_abort
@@ -622,7 +602,7 @@ signal_child "$SREF" STOP; rm -f "$OUT/c.rc"
 bg_cat c
 sleep 3
 t0=$(mono_ms); signal_child "$SREF" CONT; kill_server_9
-wait_bg c 10
+wait_bg c 10 || bad "reader c" "not confirmed gone"
 say "INFO  blocked request ended $(( $(cat "$OUT/c.t" 2>/dev/null || mono_ms) - t0 )) ms after the server died, rc=$(cat "$OUT/c.rc" 2>/dev/null): $(tr '\n' ' ' < "$OUT/c.out")"
 release_mount "$MNT"; rc=$?
 if [ "$rc" = 1 ]; then force_release_mount "$MNT"; rc=$?; fi
@@ -643,7 +623,7 @@ else eq "server closed the abandoned connection (last event)" "$(sed -E 's/^\[[0
 say "-- E. orderly shutdown (SIGTERM) with an open fid"
 mount_or_abort; exec 9< "$MNT/scratch"
 signal_child "$SREF" TERM; wait_child_exit "$SREF" 5 || say "RESIDUE: the server ignored SIGTERM"
-child_alive "$SREF" || { wait "$SPID" 2>/dev/null; SREF=""; SPID=""; }
+child_alive "$SREF" || { collect_child "$SPID"; SREF=""; SPID=""; }
 force_release_mount "$MNT" || { say "ABORT: the detach was refused (see above)"; exec 9<&-; exit 1; }
 exec 9<&-
 grep -E "stopping|after shutdown" "$OUT/server.log" | tail -2 | sed 's/^/INFO  /' | tee -a "$OUT/results.txt"

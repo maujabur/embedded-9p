@@ -11,11 +11,13 @@
 #   C4 abnormal exit status with a correct line, C5 short write reported as
 #   an errno, C6 server evidence demanded but no log.
 #
-#   tests/test_errno_oracle.sh [path-to-errno_probe]
+#   tests/test_errno_oracle.sh [path-to-errno_probe [path-to-errno_emit]]
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REAL_PROBE=${1:-$ROOT/build/errno_probe}
 [ -x "$REAL_PROBE" ] || { echo "errno_probe not built: $REAL_PROBE"; exit 2; }
+EMIT=${2:-$(dirname "$REAL_PROBE")/errno_emit}
+[ -x "$EMIT" ] || { echo "errno_emit not built: $EMIT"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/oracle.XXXXXX") || exit 2
 trap 'rm -rf "$T"' EXIT
 pass=0; fail=0; RES=""; MSG=""
@@ -182,6 +184,27 @@ PROBE_PREFIX=env PROBE_GUARD=guard_yes run expect_errno "g3" open ENOENT - x; ve
 guard_args() { [ "$*" = "x" ]; }
 PROBE_PREFIX=env PROBE_GUARD=guard_args run expect_errno "g4" open ENOENT - y; verdict bad "guard sees the exact arguments" "refused by the probe guard"
 PROBE_PREFIX=env PROBE_GUARD=guard_args run expect_errno "g5" open ENOENT - x; verdict ok "same arguments approved" ""
+
+# ---- M002-E R2: local/resource failures through the REAL emitter -> oracle.
+# errno_emit calls errno_probe.c's own fail(); the line it prints is what the
+# oracle receives. A name missing from the emitter's table would be printed as
+# E<number> and would not be recognised as local (ENFILE=E23, EFAULT=E14,
+# ENOBUFS=E105 on Linux).
+PROBE=$EMIT; unset STUB; ALIVE=""
+for en in EMFILE ENFILE ENOMEM EINTR EAGAIN ENOBUFS EFAULT; do
+  line=$("$EMIT" open "$en"); lrc=$?
+  [ "$line" = "RESULT v1 status=err stage=open errno=$en" ] && [ "$lrc" = 1 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  emitter prints '$line' (rc=$lrc) for $en"; }
+  run observe_errno "m$en" open - open "$en";                         verdict bad "emitter->oracle observe: $en is local" "local/resource failure $en"
+  run expect_errno "x$en" open ENOENT - open "$en";                   verdict bad "emitter->oracle expect: $en is local" "local/resource failure $en"
+  run expect_errno "w$en" open "$en" - open "$en";                    verdict ok  "emitter->oracle: $en when asked for exactly" ""
+done
+run observe_errno "e1" open - open ECONNRESET;                        verdict bad "emitter->oracle: ECONNRESET is transport" "transport failure ECONNRESET"
+run observe_errno "e2" open - open 999;                               verdict ok  "emitter->oracle: unknown errno stays observable" "OBSERVED.*errno=E999"
+run observe_errno "e3" open - open ENOENT;                            verdict ok  "emitter->oracle: a server-class errno is recorded" "OBSERVED.*errno=ENOENT"
+# every name the oracle calls local must come out of the emitter as that name
+for en in $(sed -n 's/^  case \$1 in \(.*\)) return 0;; esac$/\1/p' "$ROOT/tests/lib_errno_oracle.sh" | head -n1 | tr '|' ' '); do
+  line=$("$EMIT" open "$en"); [ "$line" = "RESULT v1 status=err stage=open errno=$en" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  oracle's local name $en is not emitted by name: $line"; }
+done
 
 # ---- the real probe on a scratch directory
 PROBE=$REAL_PROBE; unset STUB LOG ALIVE

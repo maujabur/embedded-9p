@@ -47,6 +47,9 @@ static const struct { int e; const char *n; } names[] = {
     {ECONNABORTED, "ECONNABORTED"}, {ENETDOWN, "ENETDOWN"},
     {ENETUNREACH, "ENETUNREACH"}, {ESHUTDOWN, "ESHUTDOWN"},
     {EAGAIN, "EAGAIN"}, {EINTR, "EINTR"}, {ENOMEM, "ENOMEM"},
+    /* local/resource failures that tests/lib_errno_oracle.sh must recognise
+     * by NAME (is_local_errno): a number such as E23 would slip past it */
+    {ENFILE, "ENFILE"}, {EFAULT, "EFAULT"}, {ENOBUFS, "ENOBUFS"},
 };
 
 static int fail(const char *stage, int e)
