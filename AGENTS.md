@@ -6,9 +6,10 @@ Build a reusable, bounded embedded 9P server, initially targeting ESP32 and nati
 
 - 00i (Mauricio): project owner, physical bench and approval of persistent environment changes.
 - 005: technical coordination and review.
-- One implementation agent at a time may modify this repository. Do not launch other writing agents or independently start another mission. The coordinator explicitly signals handoff.
+- All dispatched agents may commit and push contributions within their assigned scope, including independent audit reports. Only one implementation agent at a time may modify a shared implementation scope; parallel implementation requires explicitly assigned disjoint scopes and separate branches/worktrees. Do not independently start another mission. The coordinator explicitly signals handoff.
+- Read [coordination/README.md](coordination/README.md), [STATUS.md](coordination/STATUS.md) and [DECISIONS.md](coordination/DECISIONS.md) at dispatch. Read-only audits must not change the audited code; publication of their own report is permitted when authorized by the mission.
 - At the start, inspect git status, branch, HEAD and remote changes. Preserve user changes. Never force-push or overwrite another contributor's work.
-- At handoff, publish scoped commits, report exact SHA, CI status, outstanding issues, interface changes and next recommended action. Stop and wait for the next dispatch.
+- At handoff, publish scoped commits and a report under coordination/reports/ (or coordination/audits/ for audits), report exact SHA, CI status, outstanding issues, interface changes and next recommended action. Stop and wait for the next dispatch.
 
 ## Engineering
 
