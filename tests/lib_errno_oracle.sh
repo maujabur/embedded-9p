@@ -12,8 +12,11 @@
 #                  and equal (space separated; no spaces inside names)
 #   ABSENT_PATHS   paths that must not exist afterwards (failed create/mkdir)
 #
-# expect_errno DESC STAGE ERRNO RERROR PROBE_ARG...
-# observe_errno DESC RERROR PROBE_ARG...
+# expect_errno  DESC STAGE ERRNO RERROR PROBE_ARG...
+# observe_errno DESC STAGE RERROR PROBE_ARG...
+#   STAGE is the syscall that must fail, ALWAYS exact (even when the errno is
+#   left open): a failure at another stage, or a local/resource failure such as
+#   EMFILE or ENOMEM, measures nothing about the server and fails.
 #   RERROR is "<type>:<text>" (for example "118:Invalid argument"; "*:text" for any
 #   request type), or "-"
 #   to say that the kernel may legitimately refuse before asking the server.
@@ -35,9 +38,13 @@
 #      digest, both read successfully), ABSENT_PATHS are absent, ALIVE passes;
 #   5. the server logged no admit/close from before the probe until after the
 #      last check above: same connection throughout.
-# observe_errno is the same except that stage and errno are free (status must
-# still be err, rc 1, errno not disconnect-class): used where the kernel's
+# observe_errno is the same except that the errno is free (any errno that is not
+# disconnect-class and not a local/resource failure): used where the kernel's
 # mapping is not known in advance and must be recorded, not presumed.
+#
+# Privileged probes: when PROBE_PREFIX is set (root), PROBE_GUARD must name a
+# function that approves the exact probe binary and arguments immediately
+# before EVERY invocation; without a guard the call is refused.
 
 log_count()  { if [ -n "${LOG:-}" ] && [ -r "$LOG" ]; then wc -l < "$LOG"; else echo 0; fi; }
 log_events() { if [ -n "${LOG:-}" ] && [ -r "$LOG" ]; then
@@ -62,6 +69,14 @@ run_probe() {
   local secs=$1 f
   shift
   RUN_OUT=""
+  if [ -n "${PROBE_PREFIX:-}" ]; then
+    if [ -z "${PROBE_GUARD:-}" ] || ! declare -F "$PROBE_GUARD" >/dev/null; then
+      RUN_RC=126; RUN_OUT="refused: a privileged probe needs a PROBE_GUARD function"; return
+    fi
+    if ! "$PROBE_GUARD" "$@"; then
+      RUN_RC=126; RUN_OUT="refused by the probe guard: ${GUARD_WHY:-no reason given}"; return
+    fi
+  fi
   f=$(mktemp "${TMPDIR:-/tmp}/probe.XXXXXX") || { RUN_RC=125; return; }
   # shellcheck disable=SC2086  # PROBE_PREFIX is a command (e.g. "sudo"), possibly empty
   timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
@@ -81,6 +96,12 @@ take_state() { # prefix
   done
 }
 
+# failures of the test machine, not answers of the server
+is_local_errno() {
+  case $1 in EMFILE|ENFILE|ENOMEM|EINTR|EAGAIN|ENOBUFS|EFAULT) return 0;; esac
+  return 1
+}
+
 is_disconnect_errno() {
   case $1 in
     ECONNRESET|ENOTCONN|EPIPE|ESTALE|ETIMEDOUT|EHOSTUNREACH|ENETDOWN|ENETUNREACH|ECONNABORTED|ECONNREFUSED|ESHUTDOWN) return 0;;
@@ -90,7 +111,7 @@ is_disconnect_errno() {
 
 # parse_probe OUTPUT RC -> R_STATUS R_STAGE R_ERRNO; ORACLE_WHY on rejection
 parse_probe() {
-  local out=$1 rc=$2 nlines re
+  local out=$1 rc=$2 nlines
   R_STATUS=""; R_STAGE=""; R_ERRNO=""
   case $rc in
     124|137|143) ORACLE_WHY="TIMEOUT (rc=$rc): a timeout is not a refusal"; return 1;;
@@ -102,13 +123,20 @@ parse_probe() {
   if [ "$nlines" != 1 ]; then
     ORACLE_WHY="probe printed $nlines lines, not exactly one RESULT: ${out//$'\n'/ | }"; return 1
   fi
-  re='^RESULT v1 status=(ok|err|short)( stage=[a-z]+)?( errno=E[A-Z0-9]+)?( wrote=[0-9]+ want=[0-9]+)?$'
-  if ! [[ $out =~ $re ]]; then
+  # Exclusive grammars: an error line carries stage+errno and nothing about
+  # byte counts; a short-write line carries stage+counts and no errno.
+  local re_ok='^RESULT v1 status=ok$'
+  local re_err='^RESULT v1 status=err stage=([a-z]+) errno=(E[A-Z0-9]+)$'
+  local re_short='^RESULT v1 status=short stage=([a-z]+) wrote=([0-9]+) want=([0-9]+)$'
+  if [[ $out =~ $re_ok ]]; then
+    R_STATUS=ok
+  elif [[ $out =~ $re_err ]]; then
+    R_STATUS=err; R_STAGE=${BASH_REMATCH[1]}; R_ERRNO=${BASH_REMATCH[2]}
+  elif [[ $out =~ $re_short ]]; then
+    R_STATUS=short; R_STAGE=${BASH_REMATCH[1]}
+  else
     ORACLE_WHY="malformed RESULT line (usage error or local failure): $out"; return 1
   fi
-  R_STATUS=${BASH_REMATCH[1]}
-  R_STAGE=${BASH_REMATCH[2]# stage=}
-  R_ERRNO=${BASH_REMATCH[3]# errno=}
   case $R_STATUS:$rc in
     ok:0|err:1|short:3) ;;
     *) ORACLE_WHY="status=$R_STATUS disagrees with exit code $rc"; return 1;;
@@ -117,7 +145,6 @@ parse_probe() {
     ok)    ORACLE_WHY="the operation SUCCEEDED: nothing was refused"; return 1;;
     short) ORACLE_WHY="short write ($out): not an errno refusal"; return 1;;
   esac
-  [ -n "$R_STAGE" ] && [ -n "$R_ERRNO" ] || { ORACLE_WHY="err without stage/errno: $out"; return 1; }
   return 0
 }
 
@@ -153,13 +180,16 @@ oracle_run() {
   run_probe "${PROBE_TIMEOUT:-30}" "$@"; out=$RUN_OUT; rc=$RUN_RC
   n1=$(log_count)
   parse_probe "$out" "$rc" || { bad "$d" "$ORACLE_WHY"; return 1; }
+  if [ "$R_STAGE" != "$want_stage" ]; then
+    bad "$d" "failed at stage '$R_STAGE', wanted '$want_stage' ($out)"; return 1
+  fi
   if is_disconnect_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
     bad "$d" "transport failure $R_ERRNO at stage $R_STAGE"; return 1
   fi
+  if is_local_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
+    bad "$d" "local/resource failure $R_ERRNO at stage $R_STAGE: not an answer of the server"; return 1
+  fi
   if [ "$mode" = expect ]; then
-    if [ "$R_STAGE" != "$want_stage" ]; then
-      bad "$d" "failed at stage '$R_STAGE', wanted '$want_stage' ($out)"; return 1
-    fi
     if [ "$R_ERRNO" != "$want_errno" ]; then
       bad "$d" "got $R_ERRNO, want $want_errno ($out)"; return 1
     fi
@@ -197,4 +227,4 @@ oracle_run() {
 }
 
 expect_errno()  { local d=$1 st=$2 en=$3 sp=$4; shift 4; oracle_run expect  "$d" "$st" "$en" "$sp" "$@"; }
-observe_errno() { local d=$1 sp=$2; shift 2;              oracle_run observe "$d" ""    ""    "$sp" "$@"; }
+observe_errno() { local d=$1 st=$2 sp=$3; shift 3;         oracle_run observe "$d" "$st" ""    "$sp" "$@"; }

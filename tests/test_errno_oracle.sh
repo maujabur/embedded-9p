@@ -56,9 +56,9 @@ run expect_errno "w" open ENOENT - x;                              verdict bad "
 
 # ---- the six counterexamples from the review
 stub 'echo "RESULT v1 status=ok"'
-run observe_errno "c1" - x;                                        verdict bad "C1 observe accepted success" "SUCCEEDED"
+run observe_errno "c1" stat - x;                                        verdict bad "C1 observe accepted success" "SUCCEEDED"
 stub 'echo "RESULT v1 status=err stage=stat errno=ECONNRESET"; exit 1'
-run observe_errno "c2" - x;                                        verdict bad "C2 observe accepted a disconnect" "transport failure ECONNRESET"
+run observe_errno "c2" stat - x;                                        verdict bad "C2 observe accepted a disconnect" "transport failure ECONNRESET"
 stub "$R1"
 STATE_PATHS="$T/missing1 $T/missing2" run expect_errno "c3" open ENOENT - x
 verdict bad "C3 state reads that fail" "cannot read state"
@@ -146,12 +146,42 @@ verdict bad "refused create left a file" "should not exist"
 
 # observe: free errno, still strict about everything else
 stub "$(RERR 110 'protocol botch' 'echo "RESULT v1 status=err stage=stat errno=EIO"; exit 1')"
-run observe_errno "o" "110:protocol botch" x;                       verdict ok  "observe records" "OBSERVED.*errno=EIO"
+run observe_errno "o" stat "110:protocol botch" x;                  verdict ok  "observe records" "OBSERVED.*errno=EIO"
 stub 'echo "RESULT v1 status=err stage=stat errno=EIO"; exit 1'
-run observe_errno "o" "110:protocol botch" x;                       verdict bad "observe needs the evidence" "no 'T110"
+run observe_errno "o" stat "110:protocol botch" x;                  verdict bad "observe needs the evidence" "no 'T110"
 stub 'sleep 5'
-PROBE_TIMEOUT=1 run observe_errno "o" - x;                          verdict bad "observe rejects a timeout" "TIMEOUT"
-ALIVE=dead run observe_errno "o" - x;                               verdict bad "observe needs a live session" "precondition"
+PROBE_TIMEOUT=1 run observe_errno "o" stat - x;                          verdict bad "observe rejects a timeout" "TIMEOUT"
+ALIVE=dead run observe_errno "o" stat - x;                               verdict bad "observe needs a live session" "precondition"
+
+# ---- M002-D R2: stage, local failures, exclusive grammars, privileged guard
+stub 'echo "RESULT v1 status=err stage=open errno=EMFILE"; exit 1'
+run observe_errno "d1" open - x;                                    verdict bad "observe: EMFILE is a local failure" "local/resource failure EMFILE"
+stub 'echo "RESULT v1 status=err stage=opendir errno=EIO"; exit 1'
+run observe_errno "d2" stat - x;                                    verdict bad "observe: wrong stage" "stage 'opendir'"
+stub 'echo "RESULT v1 status=err stage=stat errno=E999"; exit 1'
+run observe_errno "d3" stat - x;                                    verdict ok  "observe: an unknown real errno is recorded" "OBSERVED.*E999"
+stub 'echo "RESULT v1 status=err stage=truncate errno=EIO"; exit 1'
+run observe_errno "d4" truncate - x;                                verdict ok  "observe: exact stage and any application errno" ""
+run observe_errno "d5" stat - x;                                    verdict bad "observe: stage truncate is not stat" "stage 'truncate'"
+stub 'echo "RESULT v1 status=err stage=open errno=ENOMEM"; exit 1'
+run expect_errno "d6" open ENOENT - x;                              verdict bad "expect: ENOMEM is local" "local/resource"
+run expect_errno "d6b" open ENOMEM - x;                             verdict ok  "expect: asked for exactly that" ""
+stub 'echo "RESULT v1 status=err stage=write errno=EIO wrote=1 want=2"; exit 1'
+run expect_errno "d7" write EIO - x;                                verdict bad "err line with byte counts" "malformed"
+stub 'echo "RESULT v1 status=short stage=write errno=EIO wrote=1 want=2"; exit 3'
+run expect_errno "d8" write EIO - x;                                verdict bad "short line with an errno" "malformed"
+stub 'echo "RESULT v1 status=err stage=write"; exit 1'
+run expect_errno "d9" write EIO - x;                                verdict bad "err without errno" "malformed"
+# a privileged probe is refused without a guard, and with a guard that says no
+stub "$R1"
+PROBE_PREFIX="env" run expect_errno "g1" open ENOENT - x;             verdict bad "privileged probe without a guard" "PROBE_GUARD"
+guard_no() { GUARD_WHY="digest changed"; return 1; }
+guard_yes() { return 0; }
+PROBE_PREFIX=env PROBE_GUARD=guard_no run expect_errno "g2" open ENOENT - x; verdict bad "guard refuses" "digest changed"
+PROBE_PREFIX=env PROBE_GUARD=guard_yes run expect_errno "g3" open ENOENT - x; verdict ok "guard approves" ""
+guard_args() { [ "$*" = "x" ]; }
+PROBE_PREFIX=env PROBE_GUARD=guard_args run expect_errno "g4" open ENOENT - y; verdict bad "guard sees the exact arguments" "refused by the probe guard"
+PROBE_PREFIX=env PROBE_GUARD=guard_args run expect_errno "g5" open ENOENT - x; verdict ok "same arguments approved" ""
 
 # ---- the real probe on a scratch directory
 PROBE=$REAL_PROBE; unset STUB LOG ALIVE
