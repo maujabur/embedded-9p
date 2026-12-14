@@ -54,6 +54,23 @@ snapshot() {
   printf '%s sha=%s' "$sz" "${sum%% *}"
 }
 
+# run_probe SECONDS ARGS... : sets RUN_OUT and RUN_RC (no subshell). The output
+# goes to a FILE, not a pipe: a grandchild that outlives the probe (and ignores
+# TERM/KILL of its group) would keep a pipe open and make the caller wait for
+# it; with a file the wait ends when the probe itself is gone. (Found on CI.)
+run_probe() {
+  local secs=$1 f
+  shift
+  RUN_OUT=""
+  f=$(mktemp "${TMPDIR:-/tmp}/probe.XXXXXX") || { RUN_RC=125; return; }
+  # shellcheck disable=SC2086  # PROBE_PREFIX is a command (e.g. "sudo"), possibly empty
+  timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+  RUN_RC=$?
+  RUN_OUT=$(cat "$f")
+  rm -f "$f"
+}
+RUN_RC=0; RUN_OUT=""
+
 # Fills ST_<n> for every path; returns 1 and sets ORACLE_WHY on failure.
 take_state() { # prefix
   local i=0 p v
@@ -133,7 +150,7 @@ oracle_run() {
   fi
   take_state PRE || { bad "$d" "precondition: $ORACLE_WHY"; return 1; }
   n0=$(log_count)
-  out=$(timeout -k 2 "${PROBE_TIMEOUT:-30}" ${PROBE_PREFIX:-} "$PROBE" "$@" 2>&1); rc=$?
+  run_probe "${PROBE_TIMEOUT:-30}" "$@"; out=$RUN_OUT; rc=$RUN_RC
   n1=$(log_count)
   parse_probe "$out" "$rc" || { bad "$d" "$ORACLE_WHY"; return 1; }
   if is_disconnect_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
@@ -160,7 +177,7 @@ oracle_run() {
     i=$((i + 1))
   done
   for p in ${ABSENT_PATHS:-}; do
-    out=$(timeout -k 2 "${BOUND:-15}" ${PROBE_PREFIX:-} "$PROBE" stat "$p" 2>&1); rc=$?
+    run_probe "${BOUND:-15}" stat "$p"; out=$RUN_OUT; rc=$RUN_RC
     if [ "$rc" != 1 ] || [ "$out" != "RESULT v1 status=err stage=stat errno=ENOENT" ]; then
       bad "$d" "$p should not exist after the refusal (probe: rc=$rc $out)"; return 1
     fi

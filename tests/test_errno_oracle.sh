@@ -84,10 +84,12 @@ stub 'echo "RESULT stage=open errno=ENOENT"; exit 1'
 run expect_errno "w" open ENOENT - x;                              verdict bad "old format" "malformed"
 stub 'sleep 5'
 PROBE_TIMEOUT=1 run expect_errno "w" open ENOENT - x;              verdict bad "timeout" "TIMEOUT"
-stub 'trap "" TERM; sleep 30'
+# a grandchild in its own session that holds the output open and outlives the
+# probe's process group: the oracle must not wait for it (seen on CI, 30 s)
+stub 'trap "" TERM; (trap "" TERM; exec setsid sleep 12) & sleep 12'
 t0=$(date +%s); PROBE_TIMEOUT=1 run expect_errno "w" open ENOENT - x; t1=$(date +%s)
 verdict bad "stubborn child is killed" "TIMEOUT"
-[ $((t1 - t0)) -le 8 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  stubborn child not bounded: $((t1-t0)) s"; }
+[ $((t1 - t0)) -le 6 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  stubborn child not bounded: $((t1-t0)) s"; }
 stub 'echo "RESULT v1 status=err stage=stat errno=ECONNRESET"; exit 1'
 run expect_errno "w" stat EACCES - x;                              verdict bad "disconnect for the wrong errno" "transport failure"
 run expect_errno "w" stat ECONNRESET - x;                          verdict ok  "disconnect, if that is the intent" ""
