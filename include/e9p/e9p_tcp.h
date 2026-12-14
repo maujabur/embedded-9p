@@ -67,6 +67,11 @@ typedef struct e9p_tcp_config {
     uint32_t send_timeout_ms;  /* reply not draining; 0=off               */
     /* TCP keepalive on accepted sockets; idle 0 disables. */
     uint32_t keepalive_idle_s, keepalive_intvl_s, keepalive_cnt;
+    /* TCP_USER_TIMEOUT (Linux): close a connection whose sent data stays
+     * unacknowledged this long. Keepalive only probes an IDLE connection; with
+     * data in flight the kernel retransmits for about 15 minutes instead.
+     * 0 = system default. lwIP has no equivalent option. */
+    uint32_t user_timeout_ms;
     /* Test aid: shrink socket buffers (0 = system default). */
     int sndbuf, rcvbuf;
     e9p_admit_fn admit;     /* optional */

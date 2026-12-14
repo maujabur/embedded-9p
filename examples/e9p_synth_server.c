@@ -39,6 +39,7 @@ static void usage(const char *a0)
             "  --waiting N        connections held while full (default 1)\n"
             "  --grace-ms N       how long a waiting connection is held (3000)\n"
             "  --keepalive I,N,C  idle s, interval s, count (default 30,5,3; 0 off)\n"
+            "  --user-timeout MS  TCP_USER_TIMEOUT: drop a peer that leaves data unacked (0 off)\n"
             "  --no-length        provider without the length callback (old behaviour)\n"
             "  -v                 log every request and reply type\n",
             a0);
@@ -91,6 +92,9 @@ int main(int argc, char **argv)
             cfg.keepalive_idle_s = x;
             cfg.keepalive_intvl_s = y;
             cfg.keepalive_cnt = z;
+            i++;
+        } else if (!strcmp(a, "--user-timeout") && v) {
+            cfg.user_timeout_ms = (uint32_t)strtoul(v, NULL, 10);
             i++;
         } else if (!strcmp(a, "--no-length")) {
             prov.length = NULL;

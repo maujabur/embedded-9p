@@ -63,8 +63,12 @@ static uint64_t now_ms(void)
 static void logf_(const e9p_tcp_server *s, const char *fmt, ...)
 {
     va_list ap;
+    struct timespec ts;
     if (!s->cfg.log)
         return;
+    clock_gettime(CLOCK_REALTIME, &ts); /* epoch ms prefix, to time events */
+    fprintf(s->cfg.log, "[%llu.%03llu] ", (unsigned long long)ts.tv_sec,
+            (unsigned long long)ts.tv_nsec / 1000000u);
     va_start(ap, fmt);
     vfprintf(s->cfg.log, fmt, ap);
     va_end(ap);
@@ -104,6 +108,10 @@ static void tune_socket(const e9p_tcp_server *s, int fd)
             setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
         if (cnt > 0)
             setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+    }
+    if (s->cfg.user_timeout_ms) {
+        unsigned ut = s->cfg.user_timeout_ms;
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof ut);
     }
     if (s->cfg.sndbuf > 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &s->cfg.sndbuf, sizeof(int));
