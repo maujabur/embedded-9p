@@ -17,7 +17,10 @@ guarantees), [memory.md](memory.md).
 embedded/
   net/e9p_net.{h,c}        socket-agnostic connection engine (ops table)
   board/e9p_board.{h,c}    logical provider: version, status, led, button
-  tests/                   host tests, hand-built frames (frames.h)
+  tests/                   host tests, hand-built frames (frames.h), host_server.c
+                           (engine + board over real loopback TCP), test_smoke.sh
+  tests/mutants/           mutation check: *.patch + run.sh (bash, git, make, cc)
+  tools/smoke9p.sh         unprivileged 9P smoke: walk/open/read/stat, validated
   Makefile                 make -C embedded test [SAN=1] [CC=clang-19]
   esp32/                   ESP-IDF project (idf.py)
     components/e9p/        wraps src/e9p_{codec,core}.c + net + board, unchanged
@@ -26,6 +29,11 @@ embedded/
     sdkconfig.defaults     build defaults (no credentials)
     sdkconfig.diag         optional overlay: per-task CPU run-time counters
     sdkconfig.local        UNTRACKED, your Wi-Fi credentials (git-ignored)
+    tools/build.sh         private, verified, new-directory build, then freeze
+    tools/freeze.sh        frozen images + manifest (the thing that gets flashed)
+    tools/flash.sh         flashes the frozen images only; dry run by default
+    tools/test_tools.sh    freeze/flash tests with a fake build and fake esptool
+    tools/test_config.sh   credential add/change/remove tests (needs an SDK)
 ```
 
 No file of the core, the POSIX transport, the root Makefile, the tests or
@@ -119,9 +127,21 @@ Differences from the POSIX transport, all deliberate:
 * `send` is judged on bytes accepted by the local send buffer; the counter is
   named `bytes_queued`, not `bytes_tx`, because lwIP does not report
   acknowledgement.
-* The deadline check before a write is kept although the step starts with a
-  sweep, because accept, logging or a slow callback can consume time between
-  the sweep and the write (tested with a clock that advances inside `accept`).
+* **R4 is enforced inside the send loop.** Every `send()` is preceded by a
+  judgement of setup, frame and send deadlines with a fresh clock, so time
+  spent in a log callback, a slow provider, an interrupted send or a partial
+  send cannot let a late byte out (M003-A review: with per-request logging,
+  19 bytes of an Rversion were written after the setup window; tests
+  `r4_every_send_is_judged`, `r4_late_poll...`, `deadlines_crossed...`). The
+  reason is chosen once (setup, frame, send) and counted once.
+* A frame in progress is recognised by `rx_have > 0`, not by a non-zero start
+  time, so a clock whose origin is 0 still times out a partial frame
+  (`clock_origin_zero`, which also reruns the main timing tests at origin 0).
+* The waiting connection is never selected on. A queued Tversion keeps its
+  socket readable, so waiting for readability would return at once for the whole
+  grace period. The engine reports `waiter_present` only, keeps a timer armed
+  and probes it with `MSG_PEEK` on each tick (at most 100 ms apart)
+  (`waiter_is_probed_not_selected`).
 * A step is non-blocking and ignores readiness: it tries `accept`/`recv`
   (cheap `EWOULDBLOCK`) on the connections it has. `select()` is used only to
   sleep.
@@ -215,34 +235,78 @@ permissions, offsets).
 * Plain 9P2000, no authentication, no encryption. Anyone who can reach the
   port can read and write. Trusted, isolated network only. The firmware logs a
   warning at boot. The adapter listens on all interfaces; the only interface is
-  the Wi-Fi station.
-* Credentials: `CONFIG_E9P_WIFI_SSID` and `CONFIG_E9P_WIFI_PASSWORD` are set
-  only in `embedded/esp32/sdkconfig.local`, which `.gitignore` excludes
-  together with `sdkconfig` and the build directories. The generated
-  `sdkconfig`, `build-*/config/sdkconfig.h` and the binary contain them: do
-  not publish a build directory or a binary built with credentials.
-* The firmware never prints the SSID or password. The Wi-Fi driver logs the
-  SSID at INFO on connect; `main.c` lowers the `wifi` tag to WARN.
-  The credentials are stored in RAM only (`WIFI_STORAGE_RAM`), not in flash.
-  Open networks and passwords shorter than 8 bytes are refused.
-* With no credentials the image starts neither Wi-Fi nor the server and logs
-  that once.
+  the Wi-Fi station. **Before powering the device on a network, whoever owns
+  that network attests it is isolated** (no route to untrusted hosts, no
+  client isolation exemptions); the firmware cannot check this.
+* **The flashed image contains the credentials.** `WIFI_STORAGE_RAM` only
+  stops the Wi-Fi driver from writing its own copy to NVS; the SSID and
+  password are compiled into the image (`CONFIG_E9P_WIFI_*`), so they are in
+  `sdkconfig`, `config/sdkconfig.{json,cmake,h}`, `main.c.obj`, `libmain.a`, the
+  ELF and the `.bin`, and therefore in the flash of the device. Treat every
+  build directory and every image built with credentials as secret material.
+* Procedure (`tools/build.sh`, section 8): use a **disposable bench
+  credential** (a dedicated SSID and password for the isolated network, not an
+  account password); build with `umask 077` into a new directory of mode 700;
+  never copy, archive, upload or attach a build directory, an image, a
+  `configure.log`/`build.log` or a monitor capture to the repository, CI, an
+  issue or a chat; keep the device physically controlled while it holds the
+  image; **rotate the credential after the bench session** and delete the
+  build directories (`rm -rf` of the one directory you created).
+* `sdkconfig.local` is git-ignored together with `sdkconfig`, `build*/` and
+  `builds/`. The SDK gives no proof that every log line is free of the SSID: the
+  Wi-Fi driver logs the SSID at INFO on connect and `main.c` lowers the `wifi`
+  tag to WARN; anything else the SDK prints is unreviewed, so serial captures
+  are private until read.
+* The firmware never prints the SSID or password. Open networks and passwords
+  shorter than 8 bytes are refused. With no credentials the image starts
+  neither Wi-Fi nor the server and logs that once.
 * NVS is not erased automatically (destructive); if `nvs_flash_init` asks for
   it the firmware stops and logs why. Erasing needs 00i's approval.
 * No host network setting is changed by anything here.
 
+### Configuration control (M003-B)
+
+Reproduced in the M003-A review: Kconfig defaults do not replace a value that
+an existing `sdkconfig` already holds. Rebuilding in the same directory after
+creating `sdkconfig.local` kept the empty credentials; the reverse, after
+removing it, would silently keep the old ones. Two controls now stand:
+
+1. `CMakeLists.txt` records a SHA-256 of the configuration inputs
+   (`sdkconfig.defaults`, overlays, `sdkconfig.local`) in the build directory
+   (`e9p_inputs.sha256`) and **fails** if the inputs differ from the record, or
+   if an `sdkconfig` exists with no record. It never prints a value.
+2. `tools/build.sh` always creates a new directory (mode 700) with a new
+   `sdkconfig`, then compares the effective SSID and password in `sdkconfig`
+   and in `config/sdkconfig.h` with the inputs (or with "empty" when there is
+   no `sdkconfig.local`) inside the shell, printing only `OK` or `MISMATCH`. It
+   rejects a credentials file with a repeated key, a backslash or an inner
+   quote. It checks again after the build that `sdkconfig` did not change.
+
+`tools/test_config.sh VERSION` runs add, change and removal with fictitious
+credentials, the stale-directory failure, an overlay that would smuggle a value
+in, and malformed files, and checks that nothing printed contains a value.
+
 ## 8. Build and test
 
-Host (any shell, no SDK):
+Host (any shell, no SDK). Each compiler, sanitizer setting and flag set gets
+its own build directory under `embedded/build/` (the tag is a checksum of
+`CC`, `SAN` and `CFLAGS`), so objects are never reused across configurations:
 
 ```sh
 make -C embedded SAN=1 test                 # gcc, ASan+UBSan
 make -C embedded SAN=1 CC=clang-19 test
 make -C embedded CFLAGS="-O2 -g -m32" test
+embedded/tests/mutants/run.sh               # mutation check (config mutants need an SDK)
 ```
 
-Firmware. One SDK per shell, one build directory per SDK (`sdkconfig` and
-the build products differ between versions):
+`test` runs `test_board`, `test_net`, and `tests/test_smoke.sh`, which starts
+`host_server` (the engine and the board provider over real loopback TCP) and the
+POSIX synthetic server, and runs `tools/smoke9p.sh` against both. That is a
+socket test of the same engine code the device runs; it is not lwIP and not a
+Linux mount.
+
+Firmware. One SDK per shell. `tools/build.sh` makes a private, new, verified
+build and freezes it:
 
 ```sh
 env -i HOME="$HOME" USER="$USER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
@@ -251,16 +315,42 @@ env -i HOME="$HOME" USER="$USER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 
 . ~/.espressif/tools/activate_idf_v5.5.6.sh          # reference
 . ~/.espressif/v6.0.2/esp-idf/export.sh              # compatibility
 cd embedded/esp32
-V=5.5.6   # or 6.0.2
-idf.py -B build-$V -DSDKCONFIG=build-$V/sdkconfig \
-       -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" -DIDF_TARGET=esp32s3 build
-# CPU run-time counters for the B02 run: add ";sdkconfig.diag"
+tools/build.sh 5.5.6                  # or 6.0.2; add --overlay sdkconfig.diag for B02
 exit
 ```
 
-`sdkconfig.local` (if present) is appended automatically. The build runs no install step (network use during the build was not
-monitored). Both SDKs build the same sources with no
-`#ifdef` on the SDK version.
+It prints the new directory (`builds/<ver>-<utc>-<pid>-<n>`, mode 700), the
+configuration check, and the frozen manifest's SHA-256. Extra checks:
+`tools/test_tools.sh` (no SDK needed) and `tools/test_config.sh VERSION`
+(SDK active).
+
+The build runs no install step (network use during the build was not
+monitored). Both SDKs build the same sources with no `#ifdef` on the SDK
+version.
+
+### Frozen images and manifest
+
+`tools/freeze.sh` (called by `build.sh`) copies the three images to
+`<build>/frozen/` (files mode 400, directory 500) and writes `manifest.txt`:
+chip, SDK and toolchain and esptool versions, flash mode/frequency/size, reset
+policy, baud, `stub=yes|no`, `credentials=present|absent`, the SHA-256 of the
+configuration inputs, the Git commit and whether the tree was dirty, and for
+each of bootloader (0x0), partition table (0x8000) and application (0x10000) its
+size and SHA-256. It never holds a credential value. The SHA-256 of the manifest
+is the **authorization token**: 00i authorizes one token, and `flash.sh`
+requires it.
+
+`tools/flash.sh` never builds and never calls `idf.py`. Given the manifest,
+the token, the by-id port and the expected USB serial, it checks the token,
+the exact key set, every image's size and SHA-256, the esptool version, that
+the port is a by-id symlink whose name contains the serial, that it resolves to
+a character device and that no other process holds it, then prints the exact
+commands. Default is a dry run that does not touch the port. `--execute` runs
+`write_flash` and then `verify_flash` with the recorded settings. An erase is
+never issued; an erase is a separate decision. Recompiling between the hash and
+the flash (what `idf.py flash` can do) is therefore not possible on this path.
+The hash of the application alone is not the manifest: the bootloader, the
+partition table and the arguments are in it too.
 
 ### SDK differences seen in this port
 
@@ -327,45 +417,52 @@ step.
 
 ### Proposed flash and monitor procedure (not executed)
 
-Preconditions: 00i approves the flash and the serial port for this run;
-`sdkconfig.local` exists locally with the bench credentials (never committed);
-the host is on the same isolated network; no other process holds the port
-(`lsof /dev/ttyACM0` empty). ModemManager is left as is unless it is shown to
-interfere (INFRA-004B proposes a udev rule, not applied).
+**Nothing below is passive.** Even the identification commands open the port,
+toggle DTR/RTS into the ROM bootloader (`default_reset`), may load a stub
+into RAM, and reset the chip afterwards (`hard_reset`), which can run the
+image that is currently in flash. 00i must authorize the opening of the
+port, the bootloader transition and the resets explicitly, for each step.
+
+Release gates, each separate and written by 00i: (1) identification only;
+(2) flash of one named manifest token; (3) monitor and resets; (4) connection
+to the isolated network; (5) Linux mount tests (privileged, M002 scripts).
+Before gate 2, besides the blockers closed in M003-B: identification matches,
+the pinout and the LED model are known (see the LED proposal), power and the
+console path (USB-Serial-JTAG on GPIO19/20, UART0 on GPIO43/44 per the vendor)
+are known, and 00i has said what in the existing flash may be overwritten.
 
 ```sh
-# 0. stable device name (listing it opens nothing)
-ls -l /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_68:EE:8F:DA:A8:58-if00
-PORT=/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_68:EE:8F:DA:A8:58-if00
+# 0. stable name (listing it opens nothing); stop if it differs or is absent
+S=68:EE:8F:DA:A8:58
+PORT=/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_${S}-if00
+ls -l "$PORT"; readlink -f "$PORT"
+lsof "$(readlink -f "$PORT")" 2>/dev/null     # must print nothing
 
-# 1. in the clean 5.5.6 shell of section 8: identity, read-only, no flash
-python -m esptool --chip esp32s3 -p $PORT chip_id        # esptool 4.14 of the 5.5.6 SDK
-python -m esptool --chip esp32s3 -p $PORT flash_id       # flash size, features, MAC
-#    Stop if the MAC differs or the flash is not 4 MB.
+# 1. gate 1, in the clean 5.5.6 shell: read-only identification.
+#    Prefer the ROM loader (no stub downloaded to RAM) where it works:
+python -m esptool --chip esp32s3 -p "$PORT" --no-stub chip_id   # esptool 4.14
+python -m esptool --chip esp32s3 -p "$PORT" --no-stub flash_id
+#    Stop on any doubt. Require: ESP32-S3, MAC = $S, flash 4 MB.
+#    Do NOT infer PSRAM or the pinout from these outputs.
 
-# 2. build (section 8), keep the build directory and the printed SHA-256
-sha256sum build-5.5.6/e9p_esp32.bin
+# 2. gate 2: build (private, new directory), keep the printed token
+tools/build.sh 5.5.6                      # prints the frozen manifest SHA-256
+#    dry run first: shows the exact commands, touches nothing
+tools/flash.sh --manifest builds/<dir>/frozen/manifest.txt --authorize <TOKEN> \
+               --port "$PORT" --expect-serial "$S"
+#    the real run, only with 00i's written release for this TOKEN:
+tools/flash.sh --manifest builds/<dir>/frozen/manifest.txt --authorize <TOKEN> \
+               --port "$PORT" --expect-serial "$S" --execute
 
-# 3. flash with the exact arguments idf.py prints for this build
-idf.py -B build-5.5.6 -p $PORT flash
-#    equivalent: python -m esptool --chip esp32s3 -p $PORT -b 460800 \
-#      --before default_reset --after hard_reset write_flash --flash_mode dio \
-#      --flash_size 4MB --flash_freq 80m 0x0 build-5.5.6/bootloader/bootloader.bin \
-#      0x8000 build-5.5.6/partition_table/partition-table.bin \
-#      0x10000 build-5.5.6/e9p_esp32.bin
-
-# 4. monitor, by 00i or an approved capture; opening the port can reset the
-#    chip (USB-Serial-JTAG DTR/RTS); the first capture should include the
-#    reset anyway
-idf.py -B build-5.5.6 -p $PORT monitor        # Ctrl-] to leave
-#    expect: "embedded-9p m003a-0, v5.5.6", the warning about plain 9P,
-#    "got IPv4 ...", "listening on tcp/5640: msize 4096, 64 fids"
+# 3. gate 3, monitor (read-only capture; the capture is private)
+idf.py -B builds/<dir> -p "$PORT" monitor        # Ctrl-] to leave
+#    expect "embedded-9p m003b-0, v5.5.6", the plain-9P warning, then either the
+#    "no Wi-Fi credentials" line or "got IPv4 ..." and "listening on tcp/5640".
 ```
 
-Then, unprivileged and from the host on the same network:
-`printf` a Tversion/Tattach frame with `nc` (or the Linux scripts of Primo
-002 once released) and read back `/version`. Repeat the whole procedure with
-the 6.0.2 build only after the 5.5.6 run is understood.
+Then, unprivileged and from the host on the isolated network:
+`tools/smoke9p.sh <device-ip> 5640 --profile board`. Repeat with the 6.0.2
+build only after the 5.5.6 run is understood.
 
-Recovery if the board does not boot: hold BOOT while plugging USB, flash again
-(or erase with `erase_flash`, which needs approval).
+Recovery if the board does not boot: hold BOOT while plugging USB and flash the
+same frozen manifest again. An `erase_flash` is a separate decision of 00i.
