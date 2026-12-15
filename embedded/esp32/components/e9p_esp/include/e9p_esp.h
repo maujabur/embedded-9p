@@ -38,11 +38,10 @@ typedef struct e9p_esp_config {
  * firmware. */
 esp_err_t e9p_esp_start(const e9p_esp_config *cfg);
 
-/* Snapshot of the engine counters, read without a lock. Call it from the
- * server task (loop_hook) for a consistent copy. From another task the
- * copy can be momentarily inconsistent, and a 64-bit counter can tear on a
- * 32-bit CPU: use it for logging, not for decisions. Returns
- * ESP_ERR_INVALID_STATE before e9p_esp_start(). */
+/* Copy of the engine counters, published by the server task once per loop
+ * iteration and read under a mutex: safe from any task, never torn, at most
+ * one iteration old. ESP_ERR_INVALID_STATE before e9p_esp_start(),
+ * ESP_ERR_TIMEOUT if the lock was not obtained within 50 ms. */
 esp_err_t e9p_esp_get_stats(e9p_net_stats *out);
 
 #ifdef __cplusplus

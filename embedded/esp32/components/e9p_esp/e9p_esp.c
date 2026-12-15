@@ -28,6 +28,7 @@
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 
@@ -48,6 +49,9 @@ static StaticTask_t g_tcb;
 static StackType_t g_stack[CONFIG_E9P_TASK_STACK] __attribute__((aligned(16)));
 
 static int g_lfd = -1;
+static SemaphoreHandle_t g_snap_lock;
+static StaticSemaphore_t g_snap_lock_buf;
+static e9p_net_stats g_snap; /* copy published by the server task */
 static int g_started;
 static e9p_esp_config g_user;
 
@@ -245,6 +249,18 @@ static void diag(const char *why)
 #endif
 }
 
+/* Only the server task reads the engine. Other tasks read this copy, which is
+ * replaced under a mutex, so they never see a torn 64-bit counter. */
+static void publish_stats(void)
+{
+    e9p_net_stats st;
+    e9p_net_stats_get(&g_net, &st);
+    if (xSemaphoreTake(g_snap_lock, 0) == pdTRUE) { /* never block the loop */
+        g_snap = st;
+        xSemaphoreGive(g_snap_lock);
+    }
+}
+
 /* ---- the server task --------------------------------------------------- */
 
 static void server_task(void *arg)
@@ -268,6 +284,7 @@ static void server_task(void *arg)
         uint32_t wait_ms;
 
         e9p_net_step(&g_net);
+        publish_stats();
         if (g_user.loop_hook)
             g_user.loop_hook(g_user.hook_ctx);
         if (wdt)
@@ -299,11 +316,10 @@ static void server_task(void *arg)
             if (w.conn_fd > maxfd)
                 maxfd = w.conn_fd;
         }
-        if (w.waiter_fd >= 0) {
-            FD_SET(w.waiter_fd, &rd); /* hang-up shows as readable */
-            if (w.waiter_fd > maxfd)
-                maxfd = w.waiter_fd;
-        }
+        /* The waiting connection is NOT watched: its queued Tversion keeps
+         * it readable, so select() would return at once for the whole grace
+         * period. The engine probes it on every step instead, and a waiter
+         * keeps timer_armed set, so steps come at least every 100 ms. */
         wait_ms = w.timer_armed ? E9P_NET_TICK_MS : CONFIG_E9P_IDLE_POLL_MS;
         if (wait_ms > CONFIG_E9P_IDLE_POLL_MS)
             wait_ms = CONFIG_E9P_IDLE_POLL_MS;
@@ -393,6 +409,7 @@ esp_err_t e9p_esp_start(const e9p_esp_config *cfg)
         return ESP_ERR_INVALID_STATE;
     }
     g_user = *cfg;
+    g_snap_lock = xSemaphoreCreateMutexStatic(&g_snap_lock_buf);
     if (open_listener() != ESP_OK)
         return ESP_FAIL;
 
@@ -416,6 +433,9 @@ esp_err_t e9p_esp_get_stats(e9p_net_stats *out)
         return ESP_ERR_INVALID_ARG;
     if (!g_started)
         return ESP_ERR_INVALID_STATE;
-    e9p_net_stats_get(&g_net, out);
+    if (xSemaphoreTake(g_snap_lock, pdMS_TO_TICKS(50)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    *out = g_snap;
+    xSemaphoreGive(g_snap_lock);
     return ESP_OK;
 }

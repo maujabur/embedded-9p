@@ -1,5 +1,6 @@
 # Local and generated. sdkconfig.local holds Wi-Fi credentials: NEVER commit.
 build*/
+builds/
 sdkconfig
 sdkconfig.old
 sdkconfig.local
