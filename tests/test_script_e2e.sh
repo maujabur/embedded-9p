@@ -57,7 +57,7 @@ server_gone && t_ok || t_bad "functional: the server is still listening"
 ls "$T"/out/results.txt >/dev/null 2>&1 && t_ok || t_bad "functional: results not preserved"
 
 # ---- 2. length and m002 phases (bodies skipped)
-for ph in length m002; do
+for ph in length m002 wdiag; do
   reset_world; run "$SMOKE" -p $ph
   want "$ph (body skipped): exit 0" "$RC" 0
   want "$ph: mountinfo empty" "$(wc -l < "$MOUNTINFO")" 0
@@ -78,6 +78,24 @@ server_gone && t_ok || t_bad "recovery: server still listening"
 # no reader of ours remains: nothing below this shell holds the fake mount files open
 sleep 0.3; [ -z "$(pgrep -f "cat $T/mnt/version" 2>/dev/null)" ] && t_ok || t_bad "recovery: a reader process remains"
 
+# ---- 3b. M002-G: the wdiag body runs to the end on a plain directory (no kernel
+# client, so no case can be refused: every refusal case must FAIL, each with its
+# own record and the three verdicts apart; the controls must pass)
+reset_world; mkdir -p "$T/mnt/gpio"; echo 0 > "$T/mnt/gpio/led"
+E9P_STUB_SKIP_BODY=0 run "$SMOKE" -p wdiag
+[ "$RC" != 0 ] && t_ok || t_bad "wdiag on a plain directory: refusals cannot happen, the run must fail"
+has "wdiag: ran its body" "== write diagnostics" "$OUTTXT"
+has "wdiag: controls pass" "PASS  scratch 4072 bytes at offset 0 + fsync" "$OUTTXT"
+has "wdiag: a write that succeeded is not a refusal" "client=FAIL protocol=FAIL state=PASS" "$OUTTXT"
+has "wdiag: the client verdict says why" "the operation SUCCEEDED" "$OUTTXT"
+want "wdiag: one record per case (4 controls + 6 refusals)" "$(ls "$T"/out/diag/*.txt 2>/dev/null | wc -l)" 10
+hasnt "wdiag" "RESIDUE" "$OUTTXT"
+want "wdiag: mountinfo empty" "$(wc -l < "$MOUNTINFO")" 0
+server_gone && t_ok || t_bad "wdiag: server still listening"
+grep -q 'step=write ret=2 errno=- want=2' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the write return"
+grep -q 'step=close ret=0' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the close result"
+grep -q 'step=fsync ret=0' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the fsync result"
+
 # ---- 4. cleanup failure turns a passing run into a failure
 reset_world; export STUB_UMOUNT_ALWAYS_FAIL=1
 run "$SMOKE" -p length
@@ -96,7 +114,7 @@ want "descendant: no umount issued" "$(calls '^umount ')" 0
 unset STUB_DESCENDANT
 
 # ---- 6. aborts for every phase before anything is touched
-for ph in functional recovery length m002; do
+for ph in functional recovery length m002 wdiag; do
   reset_world; echo "50 29 0:50 / $MNT rw - 9p 127.0.0.1 rw" > "$MOUNTINFO"
   run "$SMOKE" -p $ph
   want "abort $ph: busy mount point" "$RC" 1

@@ -507,15 +507,72 @@ static int conn_flush(e9p_tcp_server *s, conn *c)
     return 0;
 }
 
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+/* Diagnostic correlation for one exchange (M002-G): the request tag and, for
+ * the request types that carry them, fid, offset and count; for an Rwrite or
+ * Rread the count the reply carries. Read-only view of the frames already in
+ * the connection buffers. Identifiers and numbers ONLY: no payload byte (Twrite
+ * data, Rread data, names, stat records) is ever formatted. Each field is
+ * bounds-checked against the size the frame declares; a frame too short for a
+ * field simply omits it. Appended after the historical text of the line, which
+ * is unchanged (tests/lib_errno_oracle.sh and tests/lib_msize.sh match it). */
+static void ids_add(char *out, size_t cap, size_t *n, const char *fmt, ...)
+{
+    va_list ap;
+    int w;
+    if (*n + 1 >= cap)
+        return;
+    va_start(ap, fmt);
+    w = vsnprintf(out + *n, cap - *n, fmt, ap);
+    va_end(ap);
+    if (w > 0)
+        *n = (size_t)w < cap - *n ? *n + (size_t)w : cap - 1;
+}
+
+static void ids_str(const e9p_tcp_server *s, const conn *c, char *out,
+                    size_t cap)
+{
+    uint32_t rsz = le32(c->rx);
+    unsigned rt = c->rx[4], tt = c->tx[4];
+    size_t n = 0;
+    out[0] = 0;
+    if (rsz < 7 || rsz > s->cfg.msize_max || c->tx_len < 7)
+        return;
+    ids_add(out, cap, &n, " [tag=%u", (unsigned)(c->rx[5] | (c->rx[6] << 8)));
+    switch (rt) {
+    case 110: case 112: case 114: case 116: case 118: case 120: case 122:
+    case 124: case 126: /* fid is the first field of these requests */
+        if (rsz >= 11)
+            ids_add(out, cap, &n, " fid=%u", le32(c->rx + 7));
+        break;
+    default:
+        break;
+    }
+    if ((rt == 116 || rt == 118) && rsz >= 23) {
+        uint64_t off = (uint64_t)le32(c->rx + 11) | (uint64_t)le32(c->rx + 15) << 32;
+        ids_add(out, cap, &n, " off=%llu count=%u", (unsigned long long)off,
+                le32(c->rx + 19));
+    }
+    if ((tt == 117 || tt == 119) && c->tx_len >= 11)
+        ids_add(out, cap, &n, " rcount=%u", le32(c->tx + 7));
+    ids_add(out, cap, &n, "]");
+}
+
 static void log_exchange(const e9p_tcp_server *s, const conn *c)
 {
-    char ps[64];
+    char ps[64], ids[128];
     unsigned rt, tt;
     if (!s->cfg.log || s->cfg.log_level < 1)
         return;
     peer_str(&c->peer, ps, sizeof ps);
     rt = c->rx[4];
     tt = c->tx[4];
+    ids_str(s, c, ids, sizeof ids);
     if (rt == 100 && tt == 101 && c->tx_len >= 11) { /* Rversion implies a valid Tversion */
         /* Tversion/Rversion: the two msize values that were really on the
          * wire (client request, value accepted by the core). Experiment
@@ -531,10 +588,10 @@ static void log_exchange(const e9p_tcp_server *s, const conn *c)
         unsigned n = (unsigned)(c->tx[7] | (c->tx[8] << 8));
         if (n > c->tx_len - 9)
             n = (unsigned)c->tx_len - 9;
-        logf_(s, "  %s T%u -> Rerror \"%.*s\"", ps, rt, (int)n,
-              (const char *)c->tx + 9);
+        logf_(s, "  %s T%u -> Rerror \"%.*s\"%s", ps, rt, (int)n,
+              (const char *)c->tx + 9, ids);
     } else {
-        logf_(s, "  %s T%u -> R%u (%zu bytes)", ps, rt, tt, c->tx_len);
+        logf_(s, "  %s T%u -> R%u (%zu bytes)%s", ps, rt, tt, c->tx_len, ids);
     }
 }
 

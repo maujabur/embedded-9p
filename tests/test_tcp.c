@@ -1352,6 +1352,62 @@ static void test_dead_waiters_cleaned_under_flood(void)
     e9p_tcp_destroy(e.srv);
 }
 
+/* ---- M002-G: diagnostic correlation in the -v log ---------------------- */
+static FILE *idlog;
+static void tweak_idlog(e9p_tcp_config *c)
+{
+    idlog = tmpfile();
+    c->log = idlog;
+    c->log_level = 1;
+}
+
+static int log_has(const char *needle)
+{
+    char line[512];
+    rewind(idlog);
+    while (fgets(line, sizeof line, idlog))
+        if (strstr(line, needle))
+            return 1;
+    fseek(idlog, 0, SEEK_END);
+    return 0;
+}
+
+/* A refused and an accepted Twrite are logged with tag, fid, offset and count
+ * (and the reply's count); the written bytes never appear in the log. */
+static void test_log_correlation(void)
+{
+    env e;
+    int fd;
+    size_t n;
+    const char *marker = "PAYLOADMARKER-9f3a";
+    env_open(&e, tweak_idlog);
+    fd = dial(&e);
+    CHECK(handshake(&e, fd, 8192) == 0);
+    n = mk(tx, 110, 20, "wwhss", 1u, 2u, 2, "gpio", "led");
+    CHECK(rpc(&e, fd, n) == 111);
+    n = mk(tx, 112, 21, "wb", 2u, 1); /* OWRITE */
+    CHECK(rpc(&e, fd, n) == 113);
+    n = mk(tx, 118, 0x1234, "wqD", 2u, (uint64_t)0, "2\n", 2u);
+    CHECK(rpc(&e, fd, n) == 107);
+    n = mk(tx, 118, 0x1235, "wqD", 2u, (uint64_t)0x100000007ull, marker,
+           (uint32_t)strlen(marker));
+    CHECK(rpc(&e, fd, n) == 107);
+    n = mk(tx, 118, 0x1236, "wqD", 2u, (uint64_t)0, "1\n", 2u);
+    CHECK(rpc(&e, fd, n) == 119);
+    pump(&e, 50);
+    CHECK(log_has("T118 -> Rerror \"Invalid argument\" [tag=4660 fid=2 off=0 count=2]"));
+    CHECK(log_has("T118 -> Rerror \"Invalid argument\" [tag=4661 fid=2 off=4294967303 count=18]"));
+    CHECK(log_has("T118 -> R119 (11 bytes) [tag=4662 fid=2 off=0 count=2 rcount=2]"));
+    CHECK(log_has("T112 -> R113 (24 bytes) [tag=21 fid=2]"));
+    CHECK(log_has("T100 -> R101")); /* the Tversion line keeps its format */
+    CHECK(log_has("Tversion msize=8192 -> Rversion msize="));
+    CHECK(!log_has("PAYLOADMARKER"));
+    CHECK(!log_has("9f3a"));
+    close(fd);
+    e9p_tcp_destroy(e.srv);
+    fclose(idlog);
+}
+
 int main(void)
 {
     test_basic_and_fragmentation();
@@ -1382,6 +1438,7 @@ int main(void)
     test_late_frame_not_dispatched();
     test_accept_budget_fairness();
     test_dead_waiters_cleaned_under_flood();
+    test_log_correlation();
     printf("test_tcp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

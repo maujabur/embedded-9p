@@ -206,6 +206,101 @@ for en in $(sed -n 's/^  case \$1 in \(.*\)) return 0;; esac$/\1/p' "$ROOT/tests
   line=$("$EMIT" open "$en"); [ "$line" = "RESULT v1 status=err stage=open errno=$en" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  oracle's local name $en is not emitted by name: $line"; }
 done
 
+# ---- M002-G: separate verdicts, zero-byte returns, diagnostics kept on failure
+PROBE=$STUBBIN; LOG=$T/server.log; ALIVE=""; unset STATE_PATHS ABSENT_PATHS SAFE
+printf '[1.000] admit  127.0.0.1:1\n' > "$LOG"
+SHORT0='echo "RESULT v1 status=short stage=write wrote=0 want=2"; exit 3'
+# the server refused as expected (Rerror with correlation fields), the client saw zero bytes
+RERR_IDS() { echo "echo '[2.000]   127.0.0.1:1 T118 -> Rerror \"Invalid argument\" [tag=77 fid=3 off=0 count=2]' >> \"\$LOG\"; $1"; }
+stub "$(RERR_IDS "$SHORT0")"
+run expect_errno "z1" write EIO "118:Invalid argument" x
+verdict bad "zero-byte return for a positive request is not a refusal" "client=FAIL protocol=PASS state=PASS.*short write"
+run observe_errno "z2" write "118:Invalid argument" x
+verdict bad "observe: zero bytes is not recorded as an answer either" "client=FAIL protocol=PASS state=PASS"
+stub "$SHORT0"
+run expect_errno "z3" write EIO - x
+verdict bad "zero bytes with no server evidence demanded" "client=FAIL protocol=n/a state=PASS"
+# the client failure no longer hides the protocol and state verdicts
+echo AAAA > "$T/f"
+stub 'echo BBBB > "$T/f"; echo "RESULT v1 status=short stage=write wrote=0 want=2"; exit 3'
+STATE_PATHS="$T/f" run expect_errno "z4" write EIO "118:Invalid argument" x
+verdict bad "short write AND changed state AND no Rerror: all three reported" "client=FAIL protocol=FAIL state=FAIL.*short write.*no 'T118.*changed"
+echo AAAA > "$T/f"
+stub "$(RERR_IDS "$SHORT0")"
+dead_after() { [ ! -e "$T/probe-ran" ]; }
+stub "$(RERR_IDS "echo ran > \"\$T/probe-ran\"; $SHORT0")"; rm -f "$T/probe-ran"
+ALIVE=dead_after run expect_errno "z5" write EIO "118:Invalid argument" x
+verdict bad "short write on a session that then died: client and state both fail" "client=FAIL protocol=PASS state=FAIL.*no longer works"
+rm -f "$T/probe-ran"
+# SAFE: when ownership is in doubt the mount is not touched again
+n=0; counting_alive() { n=$((n + 1)); return 0; }
+unsafe() { SAFE_WHY="mount no longer ours"; return 1; }
+stub "$(RERR_IDS "$SHORT0")"
+SAFE=unsafe ALIVE=counting_alive run expect_errno "z6" write EIO "118:Invalid argument" x
+verdict bad "unsafe: state checks skipped and reported" "client=FAIL protocol=PASS state=SKIPPED.*mount no longer ours"
+[ "$n" = 1 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  SAFE=unsafe still touched the mount ($n ALIVE calls, want 1)"; }
+stub "$R1"; n=0
+SAFE=unsafe ALIVE=counting_alive run expect_errno "z7" open ENOENT - x
+verdict bad "a correct refusal still fails when the mount cannot be verified" "client=PASS protocol=n/a state=SKIPPED"
+safe_ok() { return 0; }
+SAFE=safe_ok run expect_errno "z8" open ENOENT - x;           verdict ok "SAFE passes: unchanged result" "client=PASS protocol=n/a state=PASS"
+
+# diagnostics are persisted, with the window and without payload
+DIAG_DIR=$T/diag; mkdir -p "$DIAG_DIR"
+stub "$(RERR_IDS "echo 'DIAG v1 step=open ret=3 errno=-' >> \"\$E9P_PROBE_DIAG\"; echo 'DIAG v1 step=write ret=0 errno=- want=2' >> \"\$E9P_PROBE_DIAG\"; echo 'DIAG v1 step=close ret=0 errno=-' >> \"\$E9P_PROBE_DIAG\"; $SHORT0")"
+run expect_errno "case one" write EIO "118:Invalid argument" open /m/led wronly,trunc SECRETDATA
+verdict bad "case recorded despite the failure" "client=FAIL"
+REC=$(ls "$DIAG_DIR"/001-*.txt 2>/dev/null | head -n1)
+[ -n "$REC" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  no diagnostic record written"; REC=/dev/null; }
+rec_has() { grep -qF -- "$2" "$REC" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  record lacks: $1 ($2)"; }; }
+rec_has "probe args are recorded" "probe args: open /m/led wronly,trunc <data 10 bytes>"
+rec_has "probe status" "probe rc:   3"
+rec_has "write return recorded separately" "DIAG v1 step=write ret=0 errno=- want=2"
+rec_has "close recorded separately" "DIAG v1 step=close ret=0 errno=-"
+rec_has "server line with tag/fid/offset/count" "T118 -> Rerror \"Invalid argument\" [tag=77 fid=3 off=0 count=2]"
+rec_has "three verdicts" "verdicts:   client=FAIL protocol=PASS state=PASS"
+grep -q SECRETDATA "$REC" && { fail=$((fail+1)); echo "FAIL  payload leaked into the record"; } || pass=$((pass+1))
+# a privileged probe gets no diagnostic environment
+stub 'echo "${E9P_PROBE_DIAG:-unset}" > "$T/envseen"; echo "RESULT v1 status=err stage=open errno=ENOENT"; exit 1'
+PROBE_PREFIX=env PROBE_GUARD=guard_yes run expect_errno "priv" open ENOENT - x
+[ "$(cat "$T/envseen")" = unset ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  privileged probe received E9P_PROBE_DIAG"; }
+unset DIAG_DIR
+
+# the real probe: wseq records every call separately
+PROBE=$REAL_PROBE; unset STUB
+DG=$T/dg.txt; : > "$DG"
+E9P_PROBE_DIAG=$DG "$REAL_PROBE" wseq /dev/full wronly - hello fsync > "$T/o.txt"; wrc=$?
+[ "$wrc" = 1 ] && [ "$(cat "$T/o.txt")" = "RESULT v1 status=err stage=write errno=ENOSPC" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq /dev/full: rc=$wrc $(cat "$T/o.txt")"; }
+for want_line in "DIAG v1 step=open ret=" "DIAG v1 step=write ret=-1 errno=ENOSPC want=5" "DIAG v1 step=fstat ret=0 errno=-" "DIAG v1 step=fsync ret=-1 errno=EINVAL" "DIAG v1 step=close ret=0 errno=-"; do
+  grep -qF -- "$want_line" "$DG" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq diag lacks '$want_line': $(tr '\n' '|' < "$DG")"; }
+done
+grep -q hello "$DG" && { fail=$((fail+1)); echo "FAIL  wseq diag leaked the payload"; } || pass=$((pass+1))
+[ "$(wc -l < "$DG")" = 5 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq diag line count"; }
+# without the variable nothing is written and the RESULT is the same
+out=$("$REAL_PROBE" wseq /dev/full wronly - hello); [ "$out" = "RESULT v1 status=err stage=write errno=ENOSPC" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq without diag: $out"; }
+# a deferred-error probe: ok write, failing fsync on a device that accepts the write
+: > "$DG"; E9P_PROBE_DIAG=$DG "$REAL_PROBE" wseq /dev/null wronly - hello fsync > "$T/o.txt"; wrc=$?
+grep -qF "step=write ret=5 errno=- want=5" "$DG" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq /dev/null write: $(tr '\n' '|' < "$DG")"; }
+# usage errors: nothing is attempted, and no RESULT line
+for bad_args in "wseq $T/f wronly - ''" "wseq $T/f wronly - @0" "wseq $T/f wronly - @70000" "wseq $T/f wronly x hi" "wseq $T/f wronly -1 hi" "wseq $T/f nonsense - hi" "wseq $T/f wronly - hi flush"; do
+  out=$(eval "\"$REAL_PROBE\" $bad_args" 2>/dev/null); wrc=$?
+  [ "$wrc" = 2 ] && [ -z "$out" ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq usage '$bad_args': rc=$wrc out='$out'"; }
+done
+# offset write lands where asked
+rm -f "$T/w.bin"; : > "$T/w.bin"
+"$REAL_PROBE" wseq "$T/w.bin" wronly 100 @10 > "$T/o.txt"; [ "$(cat "$T/o.txt")" = "RESULT v1 status=ok" ] && [ "$(wc -c < "$T/w.bin")" = 110 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  wseq offset write"; }
+# the existing ops record the close result separately too
+: > "$DG"; E9P_PROBE_DIAG=$DG "$REAL_PROBE" open "$T/w.bin" wronly hi > /dev/null
+grep -qF "step=write ret=2 errno=- want=2" "$DG" && grep -qF "step=close ret=0" "$DG" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  open diag: $(tr '\n' '|' < "$DG")"; }
+: > "$DG"; E9P_PROBE_DIAG=$DG "$REAL_PROBE" pwrite "$T/w.bin" 0 7 > /dev/null
+grep -qF "step=pwrite ret=7 errno=- off=0 want=7" "$DG" && grep -qF "step=close ret=0" "$DG" && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  pwrite diag: $(tr '\n' '|' < "$DG")"; }
+# end to end: real probe + oracle + record on /dev/full
+DIAG_DIR=$T/diag2; mkdir -p "$DIAG_DIR"; unset LOG
+RES=""; PROBE=$REAL_PROBE expect_errno "devfull" write ENOSPC - wseq /dev/full wronly - hello fsync >/dev/null
+verdict ok "oracle + wseq: a refusal that reached the client" "client=PASS protocol=n/a state=PASS"
+grep -qF "step=fsync ret=-1 errno=EINVAL" "$DIAG_DIR"/*devfull*.txt && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  end-to-end record lacks the fsync step"; }
+unset DIAG_DIR
+
 # ---- the real probe on a scratch directory
 PROBE=$REAL_PROBE; unset STUB LOG ALIVE
 D=$T/d; mkdir "$D"; echo hi > "$D/file"; mkdir "$D/sub"

@@ -13,6 +13,15 @@
  *   errno_probe stat|chdir|opendir|mkdir|unlink PATH
  *   errno_probe chmod   PATH OCTAL_MODE
  *   errno_probe truncate PATH LENGTH
+ *   errno_probe wseq    PATH FLAGS OFFSET DATA [fsync]
+ *                       open, ONE write (OFFSET "-": write(2) at the current
+ *                       position; a number: pwrite(2) there), then fstat, an
+ *                       optional fsync and close, ALL attempted even after a
+ *                       failed or short write, each recorded separately in the
+ *                       diagnostic file. DATA "@N" means N bytes of 'x'
+ *                       (1..65536); anything else is the literal bytes. N or
+ *                       the literal length must be > 0: a zero-length write
+ *                       is not an experiment and is a usage error.
  *
  * Output: EXACTLY one line on stdout, nothing else:
  *   RESULT v1 status=ok
@@ -22,6 +31,15 @@
  * 0 ok, 1 err, 3 short, 2 usage error (no RESULT line: the caller must treat
  * that as a local failure, not as a refusal). tests/lib_errno_oracle.sh checks
  * that the status, the exit code and the line agree.
+ *
+ * Diagnostic file (M002-G). When E9P_PROBE_DIAG names a file, every system call
+ * the probe makes in the write paths (open, write/pwrite, fstat, fsync, close)
+ * appends ONE line there, separate from the single RESULT line:
+ *   DIAG v1 step=<call> ret=<return value> errno=<NAME|-> [off=<n>] [want=<n>]
+ * ret is the value the call returned, errno is shown only when ret < 0, and the
+ * data written is never recorded (only its length). The RESULT line, the exit
+ * statuses and their meaning are unchanged: a short write (including a return
+ * of 0 for a positive request) is still status=short, never a refusal.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
@@ -52,16 +70,41 @@ static const struct { int e; const char *n; } names[] = {
     {ENFILE, "ENFILE"}, {EFAULT, "EFAULT"}, {ENOBUFS, "ENOBUFS"},
 };
 
-static int fail(const char *stage, int e)
+static const char *errname(int e, char *buf, size_t n)
 {
     size_t i;
     for (i = 0; i < sizeof names / sizeof names[0]; i++)
-        if (names[i].e == e) {
-            printf("RESULT v1 status=err stage=%s errno=%s\n", stage, names[i].n);
-            return 1;
-        }
-    printf("RESULT v1 status=err stage=%s errno=E%d\n", stage, e);
+        if (names[i].e == e)
+            return names[i].n;
+    snprintf(buf, n, "E%d", e);
+    return buf;
+}
+
+static int fail(const char *stage, int e)
+{
+    char b[24];
+    printf("RESULT v1 status=err stage=%s errno=%s\n", stage, errname(e, b, sizeof b));
     return 1;
+}
+
+/* One diagnostic line per call; no-op unless E9P_PROBE_DIAG is set. e is the
+ * errno captured right after the call (only used when ret < 0). */
+static void diag(const char *step, long long ret, int e, long long off,
+                 long long want)
+{
+    const char *path = getenv("E9P_PROBE_DIAG");
+    FILE *f;
+    char b[24];
+    if (!path || !*path || !(f = fopen(path, "a")))
+        return;
+    fprintf(f, "DIAG v1 step=%s ret=%lld errno=%s", step, ret,
+            ret < 0 ? errname(e, b, sizeof b) : "-");
+    if (off >= 0)
+        fprintf(f, " off=%lld", off);
+    if (want >= 0)
+        fprintf(f, " want=%lld", want);
+    fputc('\n', f);
+    fclose(f);
 }
 
 static int usage(void)
@@ -104,25 +147,36 @@ int main(int argc, char **argv)
         if (parse_flags(argv[3], &fl) < 0)
             return usage();
         fd = open(path, fl, 0666);
-        if (fd < 0)
-            return fail("open", errno);
+        {
+            int e = errno;
+            diag("open", fd, e, -1, -1);
+            if (fd < 0)
+                return fail("open", e);
+        }
         if (argc >= 5) {
             size_t n = strlen(argv[4]);
             ssize_t w = write(fd, argv[4], n);
+            int e = errno;
+            diag("write", (long long)w, e, -1, (long long)n);
             if (w < 0) {
-                int e = errno;
-                close(fd);
+                int cr = close(fd), ce = errno;
+                diag("close", cr, ce, -1, -1);
                 return fail("write", e);
             }
             if ((size_t)w != n) {
-                close(fd);
+                int cr = close(fd), ce = errno;
+                diag("close", cr, ce, -1, -1);
                 printf("RESULT v1 status=short stage=write wrote=%zd want=%zu\n",
                        w, n);
                 return 3;
             }
         }
-        if (close(fd) < 0)
-            return fail("close", errno);
+        {
+            int cr = close(fd), ce = errno;
+            diag("close", cr, ce, -1, -1);
+            if (cr < 0)
+                return fail("close", ce);
+        }
     } else if (!strcmp(op, "pwrite") && argc == 5) {
         static char buf[65536];
         char *end;
@@ -133,20 +187,98 @@ int main(int argc, char **argv)
             return usage();
         memset(buf, 'x', sizeof buf);
         fd = open(path, O_WRONLY);
-        if (fd < 0)
-            return fail("open", errno);
-        w = pwrite(fd, buf, (size_t)len, (off_t)off);
-        if (w < 0) {
+        {
             int e = errno;
-            close(fd);
-            return fail("pwrite", e);
+            diag("open", fd, e, -1, -1);
+            if (fd < 0)
+                return fail("open", e);
         }
-        close(fd);
+        w = pwrite(fd, buf, (size_t)len, (off_t)off);
+        {
+            int e = errno, cr, ce;
+            diag("pwrite", (long long)w, e, off, len);
+            cr = close(fd);
+            ce = errno;
+            diag("close", cr, ce, -1, -1);
+            if (w < 0)
+                return fail("pwrite", e);
+        }
         if (w != len) {
             printf("RESULT v1 status=short stage=pwrite wrote=%zd want=%ld\n",
                    w, len);
             return 3;
         }
+    } else if (!strcmp(op, "wseq") && (argc == 6 || argc == 7)) {
+        /* one write, then everything that could report a deferred error */
+        static char buf[65536];
+        const char *data = argv[5];
+        size_t len;
+        int fl, do_sync = 0, we = 0, cr, ce, fr, fe = 0, sr, se;
+        long long off = -1;
+        ssize_t w;
+        struct stat st;
+        if (argc == 7) {
+            if (strcmp(argv[6], "fsync"))
+                return usage();
+            do_sync = 1;
+        }
+        if (parse_flags(argv[3], &fl) < 0)
+            return usage();
+        if (strcmp(argv[4], "-")) {
+            char *end;
+            off = strtoll(argv[4], &end, 10);
+            if (!*argv[4] || *end || off < 0)
+                return usage();
+        }
+        if (data[0] == '@') {
+            char *end;
+            long n = strtol(data + 1, &end, 10);
+            if (!data[1] || *end || n <= 0 || (size_t)n > sizeof buf)
+                return usage();
+            memset(buf, 'x', (size_t)n);
+            data = buf;
+            len = (size_t)n;
+        } else {
+            len = strlen(data);
+        }
+        if (len == 0)
+            return usage(); /* a zero-length write proves nothing */
+        fd = open(path, fl, 0666);
+        {
+            int e = errno;
+            diag("open", fd, e, -1, -1);
+            if (fd < 0)
+                return fail("open", e);
+        }
+        w = off < 0 ? write(fd, data, len) : pwrite(fd, data, len, (off_t)off);
+        we = errno;
+        diag(off < 0 ? "write" : "pwrite", (long long)w, we, off, (long long)len);
+        sr = fstat(fd, &st);
+        se = errno;
+        diag("fstat", sr, se, -1, -1);
+        fr = 0;
+        if (do_sync) {
+            fr = fsync(fd);
+            fe = errno;
+            diag("fsync", fr, fe, -1, -1);
+        }
+        cr = close(fd);
+        ce = errno;
+        diag("close", cr, ce, -1, -1);
+        /* RESULT: the first thing that went wrong, in call order */
+        if (w < 0)
+            return fail(off < 0 ? "write" : "pwrite", we);
+        if ((size_t)w != len) {
+            printf("RESULT v1 status=short stage=%s wrote=%zd want=%zu\n",
+                   off < 0 ? "write" : "pwrite", w, len);
+            return 3;
+        }
+        if (sr < 0)
+            return fail("fstat", se);
+        if (do_sync && fr < 0)
+            return fail("fsync", fe);
+        if (cr < 0)
+            return fail("close", ce);
     } else if (!strcmp(op, "read")) {
         char buf[4096];
         fd = open(path, O_RDONLY);

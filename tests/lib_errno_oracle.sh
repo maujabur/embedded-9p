@@ -42,6 +42,28 @@
 # disconnect-class and not a local/resource failure): used where the kernel's
 # mapping is not known in advance and must be recorded, not presumed.
 #
+# Three verdicts (M002-G). The criteria above are unchanged; they are now
+# reported separately and ALL must pass:
+#   client    what the client process saw: the probe's own result (status, exit
+#             code, stage, errno). A short write, a zero-byte return for a
+#             positive request, a success, a local or transport failure, a
+#             different stage or errno all FAIL here, never as a refusal.
+#   protocol  what the server answered: the expected Rerror inside the probe's
+#             own log window (n/a when RERROR is "-").
+#   state     integrity: session alive before and after, STATE_PATHS identical,
+#             ABSENT_PATHS absent, same connection throughout.
+# A functional failure of one verdict no longer hides the others: once the probe
+# has run, the protocol and state checks are still made and reported, provided
+# it is SAFE. SAFE (optional) names a function that returns 0 while it is safe
+# to touch the mount again; when it fails the state checks are SKIPPED (reported
+# as such, the case fails) instead of operating on a mount that is in doubt.
+# DIAG_DIR (optional) names an existing directory: one text file per case keeps
+# the probe's raw output and exit status, its DIAG lines (one per system call:
+# return value, errno only if negative, separate close result), the log window
+# n0..n1 with the server's own lines (tag, fid, offset, count; never payload),
+# the state before and after, and the three verdicts. The data a probe writes is
+# not recorded, only its length.
+#
 # Privileged probes: when PROBE_PREFIX is set (root), PROBE_GUARD must name a
 # function that approves the exact probe binary and arguments immediately
 # before EVERY invocation; without a guard the call is refused.
@@ -68,7 +90,7 @@ snapshot() {
 run_probe() {
   local secs=$1 f
   shift
-  RUN_OUT=""
+  RUN_OUT=""; RUN_DIAG=""
   if [ -n "${PROBE_PREFIX:-}" ]; then
     if [ -z "${PROBE_GUARD:-}" ] || ! declare -F "$PROBE_GUARD" >/dev/null; then
       RUN_RC=126; RUN_OUT="refused: a privileged probe needs a PROBE_GUARD function"; return
@@ -78,13 +100,20 @@ run_probe() {
     fi
   fi
   f=$(mktemp "${TMPDIR:-/tmp}/probe.XXXXXX") || { RUN_RC=125; return; }
+  # The per-call diagnostic file is for ordinary probes only: a privileged probe
+  # is one of three fixed read-only operations and its environment is not extended.
   # shellcheck disable=SC2086  # PROBE_PREFIX is a command (e.g. "sudo"), possibly empty
-  timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+  if [ -n "${PROBE_PREFIX:-}" ]; then
+    timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+  else
+    E9P_PROBE_DIAG="$f.diag" timeout -k 2 "$secs" "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+  fi
   RUN_RC=$?
   RUN_OUT=$(cat "$f")
-  rm -f "$f"
+  [ -r "$f.diag" ] && RUN_DIAG=$(cat "$f.diag")
+  rm -f "$f" "$f.diag"
 }
-RUN_RC=0; RUN_OUT=""
+RUN_RC=0; RUN_OUT=""; RUN_DIAG=""
 
 # Fills ST_<n> for every path; returns 1 and sets ORACLE_WHY on failure.
 take_state() { # prefix
@@ -166,11 +195,56 @@ rerror_in_window() {
   fi
 }
 
+# Probe arguments as they may be recorded: the data a probe writes is replaced
+# by its length (only "open ... DATA" and "wseq ... DATA" carry data).
+redact_args() {
+  local i=0 a out=()
+  for a in "$@"; do
+    i=$((i + 1))
+    case "$1:$i" in
+      open:4|wseq:5) out+=("<data ${#a} bytes>");;
+      *) out+=("$a");;
+    esac
+  done
+  printf '%s' "${out[*]}"
+}
+
+DIAG_SEQ=0
+# oracle_record DESC N0 N1 "VERDICTS" PROBE_ARGS... : best effort, never fails the case
+oracle_record() {
+  local d=$1 n0=$2 n1=$3 v=$4 f slug i=0 p w
+  shift 4
+  [ -n "${DIAG_DIR:-}" ] && [ -d "$DIAG_DIR" ] || return 0
+  DIAG_SEQ=$((DIAG_SEQ + 1))
+  slug=$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '_' | cut -c1-40)
+  f=$(printf '%s/%03d-%s.txt' "$DIAG_DIR" "$DIAG_SEQ" "$slug")
+  {
+    echo "case:       $d"
+    echo "probe args: $(redact_args "$@")"
+    echo "probe rc:   ${REC_RC:-?}"
+    echo "probe out:  ${REC_OUT//$'\n'/ | }"
+    echo "probe diag: (one line per system call; ret = value returned, errno only if ret < 0)"
+    if [ -n "${REC_DIAG:-}" ]; then printf '%s\n' "$REC_DIAG" | sed 's/^/  /'; else echo "  (none)"; fi
+    echo "log window: lines $((n0 + 1))..$n1 of ${LOG:-<no log>}"
+    if [ -n "${LOG:-}" ] && [ -r "$LOG" ] && [ "$n1" -gt "$n0" ]; then
+      sed -n "$((n0 + 1)),${n1}p" "$LOG" | head -n 200 | sed 's/^/  /'
+    fi
+    for p in ${STATE_PATHS:-}; do
+      eval "w=\$PRE_$i"; echo "state before: $p: $w"
+      eval "w=\$POST_$i"; echo "state after:  $p: ${w:-<not taken>}"
+      i=$((i + 1))
+    done
+    echo "verdicts:   $v"
+  } > "$f" 2>/dev/null || true
+}
+
 # Shared body. $1 = expect|observe ; the rest is documented above.
 oracle_run() {
   local mode=$1 d=$2 want_stage=$3 want_errno=$4 spec=$5 n0 n1 ev0 ev1 rc out i p v w
+  local cv=PASS cw="" pv=PASS pw="" sv=PASS sw="" client_ok=1 vt arc aout
   shift 5
   ORACLE_WHY=""
+  REC_RC=""; REC_OUT=""; REC_DIAG=""
   ev0=$(log_events)
   if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
     bad "$d" "precondition: the session is not functional before the probe"; return 1
@@ -179,50 +253,73 @@ oracle_run() {
   n0=$(log_count)
   run_probe "${PROBE_TIMEOUT:-30}" "$@"; out=$RUN_OUT; rc=$RUN_RC
   n1=$(log_count)
-  parse_probe "$out" "$rc" || { bad "$d" "$ORACLE_WHY"; return 1; }
-  if [ "$R_STAGE" != "$want_stage" ]; then
-    bad "$d" "failed at stage '$R_STAGE', wanted '$want_stage' ($out)"; return 1
+  REC_RC=$rc; REC_OUT=$out; REC_DIAG=$RUN_DIAG
+
+  # ---- client verdict: what the process saw
+  if ! parse_probe "$out" "$rc"; then
+    cv=FAIL; cw=$ORACLE_WHY; client_ok=0
+  elif [ "$R_STAGE" != "$want_stage" ]; then
+    cv=FAIL; cw="failed at stage '$R_STAGE', wanted '$want_stage' ($out)"; client_ok=0
+  elif is_disconnect_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
+    cv=FAIL; cw="transport failure $R_ERRNO at stage $R_STAGE"; client_ok=0
+  elif is_local_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
+    cv=FAIL; cw="local/resource failure $R_ERRNO at stage $R_STAGE: not an answer of the server"; client_ok=0
+  elif [ "$mode" = expect ] && [ "$R_ERRNO" != "$want_errno" ]; then
+    cv=FAIL; cw="got $R_ERRNO, want $want_errno ($out)"; client_ok=0
   fi
-  if is_disconnect_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
-    bad "$d" "transport failure $R_ERRNO at stage $R_STAGE"; return 1
+
+  # ---- protocol verdict: what the server answered, inside the probe's window
+  if [ "$spec" = "-" ]; then
+    pv="n/a"
+  elif ! rerror_in_window "$n0" "$n1" "$spec"; then
+    pv=FAIL; pw=$ORACLE_WHY
   fi
-  if is_local_errno "$R_ERRNO" && [ "$R_ERRNO" != "$want_errno" ]; then
-    bad "$d" "local/resource failure $R_ERRNO at stage $R_STAGE: not an answer of the server"; return 1
-  fi
-  if [ "$mode" = expect ]; then
-    if [ "$R_ERRNO" != "$want_errno" ]; then
-      bad "$d" "got $R_ERRNO, want $want_errno ($out)"; return 1
-    fi
-  fi
-  if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
-    bad "$d" "refused as wanted ($R_ERRNO) but the session no longer works"; return 1
-  fi
-  take_state POST || { bad "$d" "after the refusal: $ORACLE_WHY"; return 1; }
-  i=0
-  for p in ${STATE_PATHS:-}; do
-    eval "v=\$PRE_$i; w=\$POST_$i"
-    if [ "$v" != "$w" ]; then
-      bad "$d" "state of $p changed by a refused operation: $v -> $w"; return 1
-    fi
-    i=$((i + 1))
-  done
-  for p in ${ABSENT_PATHS:-}; do
-    run_probe "${BOUND:-15}" stat "$p"; out=$RUN_OUT; rc=$RUN_RC
-    if [ "$rc" != 1 ] || [ "$out" != "RESULT v1 status=err stage=stat errno=ENOENT" ]; then
-      bad "$d" "$p should not exist after the refusal (probe: rc=$rc $out)"; return 1
-    fi
-  done
-  # Judged LAST, after every read above: lines those reads wrote lie beyond
-  # n1 and must not be mistaken for the probe's own evidence.
-  rerror_in_window "$n0" "$n1" "$spec" || { bad "$d" "$ORACLE_WHY"; return 1; }
-  ev1=$(log_events)
-  if [ "$ev0" != "$ev1" ]; then
-    bad "$d" "connection changed (admit/close in the server log) between the first and last check"; return 1
-  fi
-  if [ "$mode" = expect ]; then
-    ok "$d  (stage=$R_STAGE errno=$R_ERRNO${spec:+, server: $spec})"
+
+  # ---- state verdict: integrity, only when it is safe to touch the mount again
+  if [ -n "${SAFE:-}" ] && ! $SAFE; then
+    sv=SKIPPED; sw="not safe to touch the mount again (${SAFE_WHY:-ownership in doubt}); no further operation was made"
   else
-    ok "$d  (OBSERVED, not judged: stage=$R_STAGE errno=$R_ERRNO${spec:+; server: $spec})"
+    if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
+      sv=FAIL
+      if [ "$client_ok" = 1 ]; then sw="refused as wanted ($R_ERRNO) but the session no longer works"
+      else sw="the session no longer works"; fi
+    fi
+    if take_state POST; then
+      i=0
+      for p in ${STATE_PATHS:-}; do
+        eval "v=\$PRE_$i; w=\$POST_$i"
+        if [ "$v" != "$w" ]; then
+          sv=FAIL; sw="${sw:+$sw; }state of $p changed by a refused operation: $v -> $w"
+        fi
+        i=$((i + 1))
+      done
+    else
+      sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"
+    fi
+    for p in ${ABSENT_PATHS:-}; do
+      run_probe "${BOUND:-15}" stat "$p"; arc=$RUN_RC; aout=$RUN_OUT
+      if [ "$arc" != 1 ] || [ "$aout" != "RESULT v1 status=err stage=stat errno=ENOENT" ]; then
+        sv=FAIL; sw="${sw:+$sw; }$p should not exist after the refusal (probe: rc=$arc $aout)"
+      fi
+    done
+    # Judged LAST, after every read above: lines those reads wrote lie beyond
+    # n1 and must not be mistaken for the probe's own evidence.
+    ev1=$(log_events)
+    if [ "$ev0" != "$ev1" ]; then
+      sv=FAIL; sw="${sw:+$sw; }connection changed (admit/close in the server log) between the first and last check"
+    fi
+  fi
+
+  vt="client=$cv protocol=$pv state=$sv"
+  oracle_record "$d" "$n0" "$n1" "$vt" "$@"
+  if [ "$cv" != PASS ] || [ "$pv" = FAIL ] || [ "$sv" != PASS ]; then
+    bad "$d" "$vt${cw:+; client: $cw}${pw:+; protocol: $pw}${sw:+; state: $sw}"
+    return 1
+  fi
+  if [ "$mode" = expect ]; then
+    ok "$d  (stage=$R_STAGE errno=$R_ERRNO${spec:+, server: $spec}; $vt)"
+  else
+    ok "$d  (OBSERVED, not judged: stage=$R_STAGE errno=$R_ERRNO${spec:+; server: $spec}; $vt)"
   fi
 }
 

@@ -8,7 +8,7 @@
 # mount and umount only (the script calls sudo for those three). See
 # docs/linux-mount.md.
 #
-#   tests/mount_smoke.sh [-o EXTRA_MOUNT_OPTS] [-p functional|recovery]
+#   tests/mount_smoke.sh [-o EXTRA_MOUNT_OPTS] [-p functional|recovery|length|m002|wdiag]
 #
 # Phases: "functional" (default) is the ordinary test list; "recovery" kills,
 # stops and restarts the server under a live mount and times what happens;
@@ -16,6 +16,12 @@
 # Add --no-length to SERVER_ARGS to run the same phase against a provider
 # without the length callback (the pre-P1 behaviour); results are then only
 # recorded, not judged.
+#
+# Phase "wdiag" (M002-G) is a minimal diagnostic run for the six write failures
+# seen in the first Linux validation: it only separates an immediate error from
+# a deferred one (write, fstat, optional fsync, close, each recorded apart). It
+# asks for NO privilege beyond the functional phase's (no root probes) and keeps
+# every criterion: a zero-byte return is not a refusal. docs/linux-write-diagnosis.md.
 #
 # Phase "m002" is the post-M001/M002 validation list (setup window, established
 # idle, M001-R cases, invalid names); see docs/linux-mount-m002.md. Run it with
@@ -38,7 +44,7 @@ PHASE=functional
 MSIZE=${MSIZE:-8192}
 SERVER_ARGS=${SERVER_ARGS:-"--conns 4 --waiting 1 --grace-ms 3000"}
 while getopts "o:p:" o; do case $o in o) EXTRA=",$OPTARG";; p) PHASE=$OPTARG;; *) exit 2;; esac; done
-case $PHASE in functional|recovery|length|m002) ;; *) echo "bad phase"; exit 2;; esac
+case $PHASE in functional|recovery|length|m002|wdiag) ;; *) echo "bad phase"; exit 2;; esac
 
 # SUDO and MOUNTINFO are test hooks, honoured only with E9P_TEST_STUBS=1
 # (tests/test_script_guards.sh); a real run refuses any other value.
@@ -102,6 +108,24 @@ check() { local d=$1 out; shift
 alive() { [ "$(timeout -k 2 10 cat "$MNT/version" 2>/dev/null)" = "embedded-9p synth 0" ]; }
 # shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
 ALIVE=alive
+# Per-case diagnostic records (tests/lib_errno_oracle.sh) and the condition under
+# which the mount may be touched again after a failed case: still exactly our
+# registered mount, nothing mounted below it, mountinfo readable. Otherwise the
+# state checks are SKIPPED and reported; nothing new is done to a mount in doubt.
+DIAG_DIR=$OUT/diag; mkdir -p "$DIAG_DIR"
+post_safe() {
+  local rc
+  SAFE_WHY=""
+  _owned_still "$MNT" || { SAFE_WHY=$PRE_WHY; return 1; }
+  mount_descendants "$MNT"; rc=$?
+  case $rc in
+    1) return 0;;
+    0) SAFE_WHY="a mount exists below $MNT"; return 1;;
+    *) SAFE_WHY="mountinfo is unreadable"; return 1;;
+  esac
+}
+# shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
+SAFE=post_safe
 eq()    { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2' want '$3'"; fi; }
 # Every test below writes: never let one run outside OUR 9p mount.
 require_mounted() { _owned_still "$MNT" || { say "ABORT: $MNT is not the 9p mount this run created"; exit 1; }; }
@@ -536,6 +560,40 @@ done
 eq "20 mount/read/umount cycles" "$n" "20"
 [ -z "$cyc_bad" ] || exit 1
 
+fi
+
+if [ "$PHASE" = wdiag ] && [ "$SKIP_BODY" = 0 ]; then
+say "== write diagnostics (immediate vs deferred error)"
+# Every case is independent (its own open file), runs to completion and keeps its
+# record in $DIAG_DIR whether it passes or not. The expectations are those of the
+# functional phase and are NOT relaxed: a write that returns 0 bytes, or any other
+# short count, fails the client verdict. Each wseq call is open, ONE write, fstat,
+# optional fsync, close; the DIAG lines show which call, if any, carried the error.
+head -c 16384 /dev/urandom > "$OUT/rand16k"
+control_ok() { # DESC PROBE_ARGS... : a write that must succeed, recorded like the others
+  local d=$1 n0 n1; shift
+  n0=$(log_count); run_probe 30 "$@"; n1=$(log_count)
+  REC_RC=$RUN_RC; REC_OUT=$RUN_OUT; REC_DIAG=$RUN_DIAG
+  oracle_record "$d" "$n0" "$n1" "control" "$@"
+  if [ "$RUN_RC" = 0 ] && [ "$RUN_OUT" = "RESULT v1 status=ok" ]; then ok "$d"; else bad "$d" "rc=$RUN_RC ${RUN_OUT//$'\n'/ | }"; fi
+}
+say "-- controls: writes that must succeed (sizes 1 and iounit = msize 4096 - 24)"
+echo 0 > "$MNT/gpio/led"
+control_ok "led '1' via write(), no error expected" wseq "$MNT/gpio/led" wronly,trunc - $'1\n'
+echo 0 > "$MNT/gpio/led"
+cat "$OUT/rand16k" > "$MNT/scratch" 2>/dev/null
+control_ok "scratch 1 byte at offset 0" wseq "$MNT/scratch" wronly 0 @1
+control_ok "scratch 4072 bytes at offset 0" wseq "$MNT/scratch" wronly 0 @4072
+control_ok "scratch 4072 bytes at offset 0 + fsync" wseq "$MNT/scratch" wronly 0 @4072 fsync
+cat "$OUT/rand16k" > "$MNT/scratch" 2>/dev/null
+say "-- refusals by the server: does the error reach the client, and when?"
+STATE_PATHS="$MNT/gpio/led" expect_errno "wdiag led '2\\n' write()" write EIO "118:Invalid argument" wseq "$MNT/gpio/led" wronly,trunc - $'2\n'
+STATE_PATHS="$MNT/gpio/led" expect_errno "wdiag led '2\\n' write() + fsync" write EIO "118:Invalid argument" wseq "$MNT/gpio/led" wronly,trunc - $'2\n' fsync
+STATE_PATHS="$MNT/gpio/led" expect_errno "wdiag led 'x' write()" write EIO "118:Invalid argument" wseq "$MNT/gpio/led" wronly,trunc - x
+STATE_PATHS="$MNT/scratch" expect_errno "wdiag scratch 1 byte past capacity" pwrite ENOSPC "118:No space left on device" wseq "$MNT/scratch" wronly 16384 @1
+STATE_PATHS="$MNT/scratch" expect_errno "wdiag scratch 4096 past capacity" pwrite ENOSPC "118:No space left on device" wseq "$MNT/scratch" wronly 16384 @4096
+STATE_PATHS="$MNT/scratch" expect_errno "wdiag scratch 4096 past capacity + fsync" pwrite ENOSPC "118:No space left on device" wseq "$MNT/scratch" wronly 16384 @4096 fsync
+say "INFO  records: $DIAG_DIR (one file per case; the server log lines carry tag, fid, offset and count, never payload)"
 fi
 
 if [ "$PHASE" = recovery ]; then
