@@ -254,16 +254,36 @@ static void do_accept(e9p_net *s)
 
 /* ---- request serving -------------------------------------------------- */
 
-/* 1 = reply still queued, 0 = fully queued into the send buffer, -1 = close */
+/* The deadline functions are defined below; conn_flush needs them. */
+enum { DL_NONE = 0, DL_SETUP, DL_FRAME, DL_SEND };
+static int deadline_hit(const e9p_net *s, uint64_t now);
+static const char *deadline_name(int d);
+static void deadline_count(e9p_net *s, int d);
+
+/* 1 = reply still queued, 0 = fully queued into the send buffer, -1 = close
+ * (c->close_why says why).
+ *
+ * R4: EVERY send() is preceded by a judgement of every applicable deadline
+ * (setup, frame, send) with a fresh clock. Time can pass between the check
+ * that led here and the write: a log callback, a slow provider, an
+ * interrupted or partial send. If any deadline has expired nothing more is
+ * written, the reason is chosen once (setup, then frame, then send) and
+ * counted once. */
 static int conn_flush(e9p_net *s)
 {
     e9p_net_conn *c = &s->conn;
     int intr = 0;
     while (c->tx_off < c->tx_len) {
-        int native = 0;
-        long n = s->cfg.ops.send(s->cfg.ops.user, c->fd,
-                                 s->mem.tx + c->tx_off, c->tx_len - c->tx_off,
-                                 &native);
+        int native = 0, d;
+        long n;
+        d = deadline_hit(s, now_ms(s));
+        if (d != DL_NONE) {
+            deadline_count(s, d);
+            c->close_why = deadline_name(d);
+            return -1;
+        }
+        n = s->cfg.ops.send(s->cfg.ops.user, c->fd, s->mem.tx + c->tx_off,
+                            c->tx_len - c->tx_off, &native);
         if (n > 0) {
             /* progress is dated when it happens, not before a callback */
             c->t_tx_progress = c->t_last_io = now_ms(s);
@@ -276,6 +296,7 @@ static int conn_flush(e9p_net *s)
             continue;
         if (n == E9P_NET_INTR || n == E9P_NET_AGAIN || n == 0)
             return 1;
+        c->close_why = "send error";
         return -1;
     }
     c->tx_len = c->tx_off = 0;
@@ -309,8 +330,6 @@ static void log_exchange(const e9p_net *s)
     }
 }
 
-enum { DL_NONE = 0, DL_SETUP, DL_FRAME, DL_SEND };
-
 /* Which deadline, if any, has passed. Pure function of state and clock. */
 static int deadline_hit(const e9p_net *s, uint64_t now)
 {
@@ -318,7 +337,9 @@ static int deadline_hit(const e9p_net *s, uint64_t now)
     if (s->cfg.setup_timeout_ms && c->setup_armed &&
         span_ms(now, c->t_setup) >= s->cfg.setup_timeout_ms)
         return DL_SETUP;
-    if (s->cfg.frame_timeout_ms && c->t_frame_start &&
+    /* rx_have, not t_frame_start, says a frame is in progress: a clock that
+     * starts at zero would make a start time of 0 look like "no frame". */
+    if (s->cfg.frame_timeout_ms && c->rx_have > 0 &&
         span_ms(now, c->t_frame_start) >= s->cfg.frame_timeout_ms)
         return DL_FRAME;
     if (s->cfg.send_timeout_ms && c->tx_off < c->tx_len &&
@@ -548,20 +569,15 @@ void e9p_net_step(e9p_net *s)
 
     if (c->fd >= 0) {
         if (c->tx_off < c->tx_len) {
-            /* A reply is queued: judge ANY applicable deadline once with a
-             * fresh clock BEFORE writing, so late progress cannot erase the
-             * evidence of the delay (R4). The reason is counted once. */
-            int dl = deadline_hit(s, now_ms(s));
-            if (dl != DL_NONE) {
-                deadline_count(s, dl);
-                conn_close(s, deadline_name(dl));
-            } else {
-                int f = conn_flush(s);
-                if (f < 0)
-                    conn_close(s, "send error");
-                else if (f == 0 && conn_serve(s) < 0)
-                    conn_close(s, c->close_why ? c->close_why : "closed");
-            }
+            /* A reply is queued: conn_flush judges every deadline with a
+             * fresh clock before each send (R4). */
+            int f;
+            c->close_why = NULL;
+            f = conn_flush(s);
+            if (f < 0)
+                conn_close(s, c->close_why ? c->close_why : "send error");
+            else if (f == 0 && conn_serve(s) < 0)
+                conn_close(s, c->close_why ? c->close_why : "closed");
         } else if (conn_serve(s) < 0) {
             conn_close(s, c->close_why ? c->close_why : "closed");
         }
@@ -576,10 +592,10 @@ void e9p_net_wait_info(const e9p_net *s, e9p_net_wait *out)
     const e9p_net_conn *c = &s->conn;
     out->conn_fd = c->fd;
     out->conn_want_write = c->fd >= 0 && c->tx_off < c->tx_len;
-    out->waiter_fd = s->waiter.fd;
+    out->waiter_present = s->waiter.fd >= 0;
     out->listener_paused = s->accept_paused;
     out->timer_armed = s->accept_paused || s->waiter.fd >= 0 ||
-                       (c->fd >= 0 && (c->t_frame_start ||
+                       (c->fd >= 0 && (c->rx_have > 0 ||
                                        c->tx_off < c->tx_len ||
                                        c->setup_armed));
 }

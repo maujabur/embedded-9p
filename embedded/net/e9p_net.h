@@ -164,7 +164,11 @@ typedef struct e9p_net_sockopt_report {
 typedef struct e9p_net_wait {
     int conn_fd;         /* active connection, or -1                        */
     int conn_want_write; /* reply pending: wait for writable, not readable  */
-    int waiter_fd;       /* waiting connection (watch for hang-up), or -1   */
+    /* A connection is waiting. Do NOT select() on it: its queued Tversion
+     * keeps it readable and a loop that waits for readability would spin
+     * through the whole grace period. The engine probes it on every step
+     * (at most E9P_NET_TICK_MS apart while timer_armed). */
+    int waiter_present;
     int listener_paused; /* do not watch the listener (accept failed)       */
     int timer_armed;     /* a deadline is running: sleep at most TICK_MS    */
 } e9p_net_wait;

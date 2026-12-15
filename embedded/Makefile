@@ -5,8 +5,12 @@
 #   make -C embedded test CC=clang
 #   make -C embedded size            code size of the portable embedded parts
 CC      ?= cc
-BUILD   ?= build
 CFLAGS  ?= -O2 -g
+# One build directory per compiler, sanitizer setting and flags, so objects made
+# with one configuration are never reused by another (make compares timestamps,
+# not flags). Override BUILD only if you also keep it unique.
+TAG     := $(shell printf '%s|%s|%s' '$(CC)' '$(SAN)' '$(CFLAGS)' | cksum | cut -d' ' -f1)
+BUILD   ?= build/$(notdir $(firstword $(CC)))-san$(if $(SAN),$(SAN),0)-$(TAG)
 WARN    := -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual \
            -Wstrict-prototypes -Wmissing-prototypes -Werror
 INC     := -I../include -I.
@@ -20,9 +24,10 @@ CORE_SRC := $(ROOT)/src/e9p_codec.c $(ROOT)/src/e9p_core.c
 HDRS     := $(wildcard ../include/e9p/*.h net/*.h board/*.h tests/*.h)
 
 .PHONY: test size clean
-test: $(BUILD)/test_board $(BUILD)/test_net
+test: $(BUILD)/test_board $(BUILD)/test_net $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 	$(BUILD)/test_board
 	$(BUILD)/test_net
+	tests/test_smoke.sh $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 
 $(BUILD)/test_board: tests/test_board.c board/e9p_board.c $(CORE_SRC) $(HDRS)
 	@mkdir -p $(BUILD)
@@ -32,6 +37,24 @@ $(BUILD)/test_net: tests/test_net.c net/e9p_net.c board/e9p_board.c $(CORE_SRC) 
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(WARN) -Wno-unused-function $(INC) tests/test_net.c net/e9p_net.c board/e9p_board.c $(CORE_SRC) -o $@
 
+$(BUILD)/host_server: tests/host_server.c net/e9p_net.c board/e9p_board.c $(CORE_SRC) $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(WARN) $(INC) tests/host_server.c net/e9p_net.c board/e9p_board.c $(CORE_SRC) -o $@
+
+# The POSIX synthetic server, built by the root Makefile into our build tree
+# (root files are not modified), as a second, independent peer for the smoke test.
+$(BUILD)/synth/e9p_synth_server: $(wildcard ../src/*.c ../src/posix/*.c ../examples/*.c ../include/e9p/*.h)
+	$(MAKE) -C .. BUILD=$(abspath $(BUILD))/synth CC='$(CC)' CFLAGS='$(CFLAGS)' $(abspath $(BUILD))/synth/e9p_synth_server
+
+# Single suites, used by tests/mutants/run.sh
+.PHONY: check-net check-board check-smoke
+check-net: $(BUILD)/test_net
+	$(BUILD)/test_net
+check-board: $(BUILD)/test_board
+	$(BUILD)/test_board
+check-smoke: $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
+	tests/test_smoke.sh $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
+
 size:
 	@mkdir -p $(BUILD)
 	$(CC) -Os $(WARN) $(INC) -c net/e9p_net.c -o $(BUILD)/size_net.o
@@ -39,4 +62,4 @@ size:
 	size $(BUILD)/size_net.o $(BUILD)/size_board.o
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build

@@ -40,6 +40,7 @@ typedef struct fsock {
     long send_budget;   /* -1 unlimited */
     int send_fail;
     size_t recv_chunk;  /* 0 unlimited */
+    unsigned send_intr; /* next N send() calls return EINTR */
     uint8_t out[BUFSZ];
     size_t out_len;
     unsigned recv_calls, send_calls;
@@ -50,6 +51,9 @@ static struct world {
     uint64_t clunk_adv;  /* time a provider clunk "takes" */
     uint64_t accept_adv; /* time each accept() call takes */
     uint64_t recv_adv;   /* time each recv() call takes */
+    uint64_t send_adv;   /* time each send() call takes */
+    uint64_t log_adv;    /* time a log line containing log_match takes */
+    const char *log_match;
     fsock s[NSOCK];
     int pend[NSOCK];
     unsigned npend, accept_calls;
@@ -119,6 +123,11 @@ static long f_send(void *u, int fd, const void *buf, size_t len, int *native)
     (void)u;
     *native = 0;
     s->send_calls++;
+    W.now += W.send_adv;
+    if (s->send_intr) {
+        s->send_intr--;
+        return E9P_NET_INTR;
+    }
     if (s->send_fail)
         return E9P_NET_FAIL;
     if (s->send_budget >= 0 && n > (size_t)s->send_budget)
@@ -169,6 +178,8 @@ static void f_log(void *u, const char *fmt, va_list ap)
     if (W.log_len + 300 >= sizeof W.log)
         return;
     n = vsnprintf(W.log + W.log_len, 300, fmt, ap);
+    if (W.log_match && n > 0 && strstr(W.log + W.log_len, W.log_match))
+        W.now += W.log_adv; /* a slow log sink */
     if (n > 0)
         W.log_len += (size_t)n < 299 ? (size_t)n : 299;
     W.log[W.log_len++] = '\n';
@@ -231,6 +242,7 @@ static e9p_session sess;
 static e9p_fid fids[64];
 static uint8_t rxb[4096], txb[4096];
 static e9p_net_config cfg;
+static uint64_t g_origin = 1000; /* clock value at start; 0 is a legal origin */
 
 static void base_cfg(e9p_net_config *c)
 {
@@ -271,7 +283,7 @@ static void start_cfg(const e9p_net_config *c)
 {
     e9p_net_mem m = mem();
     memset(&W, 0, sizeof W);
-    W.now = 1000;
+    W.now = g_origin;
     W.optval[E9P_NET_OPT_KEEPCNT] = 9; /* "platform defaults" */
     W.optval[E9P_NET_OPT_KEEPIDLE] = 7200;
     W.optval[E9P_NET_OPT_KEEPINTVL] = 75;
@@ -711,6 +723,156 @@ static void test_deadlines_crossed_inside_a_step(void)
     CHECK(log_has("late frame T110 discarded before dispatch"));
 }
 
+/* R4 on the embedded engine: every send() is preceded by a judgement of every
+ * deadline with a fresh clock. Counterexample found in the M003-A review: with
+ * per-request logging a slow log sink moved the clock past the setup window
+ * between the check and the first send, and 19 bytes (an Rversion) went out
+ * after the deadline. */
+static void test_admission_and_grace(void);
+static void test_r4_every_send_is_judged(void)
+{
+    e9p_net_config c;
+    fb f;
+    int fd;
+    unsigned sends;
+
+    /* 1. the reviewer's case: a log callback crosses the setup deadline */
+    base_cfg(&c);
+    c.log_level = 1;
+    start_cfg(&c);
+    W.log_match = "Tversion";
+    W.log_adv = 1;
+    fd = connect_peer();
+    step();
+    advance(9999);
+    t_version(&f, 4096); pushf(fd, &f);
+    step();
+    CHECK(W.s[fd].out_len == 0);              /* not one byte after the window */
+    CHECK(!W.s[fd].open);
+    CHECK(stats().timeouts == 1 && stats().setup_timeouts == 1);
+    CHECK(stats().bytes_queued == 0);
+    CHECK(log_has("setup deadline expired"));
+
+    /* 2. the same without the log: the reply goes out (control) */
+    base_cfg(&c);
+    c.log_level = 1;
+    start_cfg(&c);
+    fd = connect_peer();
+    step();
+    advance(9990);
+    t_version(&f, 4096); pushf(fd, &f);
+    step();
+    CHECK(W.s[fd].open && replies(fd) == 1 && stats().timeouts == 0);
+
+    /* 3. EINTR: the interrupted send takes time, the retry must not write */
+    start();
+    fd = connect_peer();
+    step();
+    advance(9999);
+    W.s[fd].send_intr = 1;
+    W.send_adv = 2;
+    t_version(&f, 4096); pushf(fd, &f);
+    sends = W.s[fd].send_calls;
+    step();
+    CHECK(W.s[fd].send_calls == sends + 1);   /* only the interrupted call */
+    CHECK(W.s[fd].out_len == 0 && !W.s[fd].open);
+    CHECK(stats().timeouts == 1 && stats().setup_timeouts == 1);
+
+    /* 4. partial progress: the first send takes 1 ms and crosses the window;
+     * the remainder must not be written; exactly one timeout, reason setup */
+    start();
+    fd = connect_peer();
+    step();
+    advance(9999);
+    W.s[fd].send_budget = 5;
+    W.send_adv = 1;
+    t_version(&f, 4096); pushf(fd, &f);
+    sends = W.s[fd].send_calls;
+    step();
+    CHECK(W.s[fd].send_calls == sends + 1);
+    CHECK(W.s[fd].out_len == 5);              /* what was already queued */
+    CHECK(!W.s[fd].open);
+    CHECK(stats().timeouts == 1 && stats().setup_timeouts == 1 &&
+          stats().closed == 1);
+    CHECK(stats().bytes_queued == 5);
+
+    /* 5. partial progress that does NOT cross anything keeps going */
+    start();
+    fd = connect_peer();
+    step();
+    W.s[fd].send_budget = 5;
+    t_version(&f, 4096); pushf(fd, &f);
+    step();
+    CHECK(W.s[fd].open && W.s[fd].out_len == 5 && stats().partial_sends == 1);
+    W.s[fd].send_budget = -1;
+    step();
+    CHECK(replies(fd) == 1 && W.s[fd].open && stats().timeouts == 0);
+
+    /* 6. a failing send is reported as a send error, not as a deadline */
+    start();
+    fd = connect_peer();
+    step();
+    W.s[fd].send_fail = 1;
+    t_version(&f, 4096); pushf(fd, &f);
+    step();
+    CHECK(!W.s[fd].open && stats().timeouts == 0);
+    CHECK(log_has("(send error)"));
+}
+
+/* A frame in progress must be recognised even when the clock origin is 0. */
+static void test_clock_origin_zero(void)
+{
+    uint64_t keep = g_origin;
+    int fd;
+    g_origin = 0;
+    /* the first byte of a frame is seen at exactly t = 0 */
+    start();
+    fd = connect_peer();
+    step();
+    push(fd, "\x13\x00\x00", 3);
+    step();
+    advance(4999); step();
+    CHECK(W.s[fd].open);
+    advance(1); step();
+    CHECK(!W.s[fd].open);
+    CHECK(stats().timeouts == 1 && stats().setup_timeouts == 0);
+    CHECK(log_has("partial frame timed out"));
+    test_setup_window_is_absolute();
+    test_frame_timeout_and_idle();
+    test_renegotiation();
+    test_backpressure_and_send_deadline();
+    test_r4_late_poll_cannot_be_rescued();
+    test_admission_and_grace();
+    g_origin = keep;
+}
+
+/* The waiting connection must never make the adapter spin: the engine does
+ * not read it, reports it by presence only, keeps a timer armed so it is
+ * probed on every tick, and still drops it when the peer leaves. */
+static void test_waiter_is_probed_not_selected(void)
+{
+    int a, b;
+    fb f;
+    e9p_net_wait w;
+    start();
+    a = connect_peer();
+    establish(a);
+    b = connect_peer();
+    t_version(&f, 4096);
+    pushf(b, &f);                 /* queued Tversion: the socket stays readable */
+    step();
+    e9p_net_wait_info(&eng, &w);
+    CHECK(w.waiter_present && w.timer_armed);
+    CHECK(W.s[b].recv_calls == 0);   /* the engine never reads a waiter */
+    advance(100); step(); advance(100); step();
+    CHECK(W.s[b].recv_calls == 0 && W.s[b].open);
+    W.s[b].gone = 1;
+    advance(100); step();
+    CHECK(!W.s[b].open);
+    e9p_net_wait_info(&eng, &w);
+    CHECK(!w.waiter_present);
+}
+
 static void test_admission_and_grace(void)
 {
     int a, b, c, d;
@@ -1089,6 +1251,8 @@ int main(void)
     test_r4_late_poll_cannot_be_rescued();
     test_send_progress_dated_after_callback();
     test_deadlines_crossed_inside_a_step();
+    test_r4_every_send_is_judged();
+    test_waiter_is_probed_not_selected();
     test_admission_and_grace();
     test_free_slot_beats_expired_grace_and_r3_clock();
     test_sockopts();
@@ -1097,6 +1261,7 @@ int main(void)
     test_every_close_path_releases_fids();
     test_work_bounds();
     test_init_validation();
+    test_clock_origin_zero();
     test_hostile_input();
     if (failures) {
         printf("test_net: %d FAILED\n", failures);
