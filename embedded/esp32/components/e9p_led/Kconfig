@@ -78,12 +78,16 @@ menu "Embedded 9P onboard LED (WS2812 via RMT)"
             Also guarantees the WS2812 reset (low) time between frames.
 
     config E9P_LED_TX_TIMEOUT_MS
-        int "Bound on one transmission (ms)"
+        int "Submission to observed completion, at most (ms)"
         depends on E9P_LED_ENABLE
-        range 1 200
+        range 1 1000
         default 20
         help
-            One frame takes about 40 us. This only bounds a stuck peripheral:
-            a timeout is a failed application, never a hang.
+            One frame takes about 30 us. Submission never blocks; completion is
+            counted by the RMT interrupt and checked when the server loop polls
+            the board (at most one loop period, 250 ms by default, later). A
+            transmission not seen complete by then ISOLATES the LED output until
+            reboot: no further frame is sent, every request is refused and
+            counted, status shows out=I. There is no automatic recovery.
 
 endmenu
