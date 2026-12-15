@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# shellcheck disable=SC2034,SC2016
+# shellcheck disable=SC2034,SC2016,SC2218  # SC2218: the tests define && remove a "sed" shadow function
 #
 # Regression tests for M002-I: the five findings (H1-H5) of the independent
 # audit of M002-G/H (coordination/audits/20261215-1612_codex_m002h-wdiag.md).
