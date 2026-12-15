@@ -1,0 +1,14 @@
+T118 tag=9 -> R107 Invalid argument
+led b'2\n' unchanged b'0\n'
+T118 tag=24 -> R107 No space left on device
+scratch 16384 4072 unchanged 16384
+T118 tag=31 -> R107 No space left on device
+scratch 20456 24 unchanged 16384
+T118 tag=42 -> R107 Invalid argument
+led b'11' unchanged b'1\n'
+T118 tag=49 -> R107 Invalid argument
+led b'x' unchanged b'1\n'
+T118 tag=56 -> R107 Invalid argument
+led b'10' unchanged b'1\n'
+T118 tag=63 -> R107 Invalid argument
+led b'1\n\n' unchanged b'1\n'

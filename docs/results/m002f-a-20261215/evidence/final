@@ -1,0 +1,7 @@
+Tue Dec 15 01:27:10 UTC 2026
+65fa7619a1a0762ae2026511ecf674bb5c1cee83
+absent /mnt/e9p
+absent /mnt/e9p2
+module 9p 81920 0 - Live 0x0000000000000000
+module 9pnet_fd 24576 0 - Live 0x0000000000000000
+module 9pnet 114688 2 9p,9pnet_fd, Live 0x0000000000000000

@@ -1,0 +1,6 @@
+79 FAIL  echo 2 > led is rejected  [short write (RESULT v1 status=short stage=write wrote=0 want=2): not an errno refusal]
+89 FAIL  write at scratch capacity  [short write (RESULT v1 status=short stage=pwrite wrote=0 want=4096): not an errno refusal]
+92 FAIL  rejected led write '11'  [short write (RESULT v1 status=short stage=write wrote=0 want=2): not an errno refusal]
+93 FAIL  rejected led write 'x'  [short write (RESULT v1 status=short stage=write wrote=0 want=1): not an errno refusal]
+94 FAIL  rejected led write '10'  [short write (RESULT v1 status=short stage=write wrote=0 want=2): not an errno refusal]
+95 FAIL  rejected led write '1\n\n'  [short write (RESULT v1 status=short stage=write wrote=0 want=3): not an errno refusal]

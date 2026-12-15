@@ -1,0 +1,176 @@
+== environment
+git:    65fa7619a1a0762ae2026511ecf674bb5c1cee83
+kernel: Linux 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64
+date:   2026-12-15T01:26:53Z
+tools:  cc=cc (Debian 14.2.0-19) 14.2.0; bash=5.2.37(1)-release; python3=Python 3.13.5; mount=mount from util-linux 2.41.5 (libmount 2.41.5: selinux, smack, btrfs, verity, namespaces, idmapping, fd-based-mount, statmount, statx, assert, debug); timeout=timeout (GNU coreutils) 9.7
+build:  CFLAGS="-O2 -g" (scripts build with make CFLAGS="-O2 -g")
+phase:  functional   output: <checkout>/build/mount-run/20261215T012652Z-1004146-functional
+binary: server=61e633ea7dab257bc1a7e587c6fdc54631c6733f3c6a017fa3fa81f7dfbee3d2 probe=35df52dd253b89262fedc5357019d6ac5108ebe4f441ebdb99c6577374d39185 (digests taken right after the build)
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=8192
+server: <checkout>/build/mount-run/20261215T012652Z-1004146-functional/bin/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1
+== mount
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+mount line options: rw,access=any,msize=4096,trans=tcp,noextend,port=5640
+PASS  mount is ours and is 9p (285:0:50:9p)
+INFO  client_requested_msize=8192 server_max_msize=4096 wire_tversion=8192 wire_rversion=4096 negotiated_msize=4096
+INFO  effective mount options: rw,access=any,msize=4096,trans=tcp,noextend,port=5640
+INFO  server settings: listening on 127.0.0.1:5640 server_max_msize=4096 fids=64 conns=1 waiting=1 grace=3000ms setup=10000ms frame_timeout=5000ms
+PASS  msize values known and consistent
+== ls / stat
+PASS  ls root
+PASS  ls -l
+total 1025
+dr-xr-xr-x 2 4294967294 4294967294       0 Dec 31  1969 gpio
+-r--r--r-- 1 4294967294 4294967294 1048576 Dec 31  1969 pattern
+drwx------ 2 4294967294 4294967294       0 Dec 31  1969 private
+-rw-rw-rw- 1 4294967294 4294967294       0 Dec 31  1969 scratch
+-rw------- 1 4294967294 4294967294       0 Dec 31  1969 secret
+--w--w--w- 1 4294967294 4294967294       0 Dec 31  1969 sink
+-r--r--r-- 1 4294967294 4294967294      62 Dec 31  1969 status
+-r--r--r-- 1 4294967294 4294967294      20 Dec 31  1969 version
+PASS  ls gpio
+PASS  ls -la
+PASS  stat file
+  File: /mnt/e9p/version
+  Size: 20        	Blocks: 1          IO Block: 4096   regular file
+Device: 0,50	Inode: 4           Links: 1
+Access: (0444/-r--r--r--)  Uid: (4294967294/ UNKNOWN)   Gid: (4294967294/ UNKNOWN)
+Access: 1969-12-31 21:00:00.000000000 -0300
+Modify: 1969-12-31 21:00:00.000000000 -0300
+Change: 1969-12-31 21:00:00.000000000 -0300
+ Birth: -
+  File: /mnt/e9p/status
+  Size: 62        	Blocks: 1          IO Block: 4096   regular file
+Device: 0,50	Inode: 5           Links: 1
+Access: (0444/-r--r--r--)  Uid: (4294967294/ UNKNOWN)   Gid: (4294967294/ UNKNOWN)
+Access: 1969-12-31 21:00:00.000000000 -0300
+Modify: 1969-12-31 21:00:00.000000000 -0300
+Change: 1969-12-31 21:00:00.000000000 -0300
+ Birth: -
+  File: /mnt/e9p/gpio
+  Size: 0         	Blocks: 0          IO Block: 4096   directory
+Device: 0,50	Inode: 6           Links: 2
+Access: (0555/dr-xr-xr-x)  Uid: (4294967294/ UNKNOWN)   Gid: (4294967294/ UNKNOWN)
+Access: 1969-12-31 21:00:00.000000000 -0300
+Modify: 1969-12-31 21:00:00.000000000 -0300
+Change: 1969-12-31 21:00:00.000000000 -0300
+ Birth: -
+PASS  stat type of dir
+PASS  stat perms version
+PASS  stat size of version
+INFO  status after ls/stat: up=00000000s conns=01 wait=00 fidpeak=003 frames=000000000258
+== cat (declared length 0)
+PASS  cat version
+PASS  cat status is one 62-byte line
+PASS  cat led
+PASS  cat button
+PASS  cat pattern 1 MiB md5
+INFO  1 MiB cat took 261 Tread frames (client_requested_msize=8192 server_max_msize=4096 wire_tversion=8192 wire_rversion=4096 negotiated_msize=4096)
+INFO  dd bs=1M took 259 Tread frames (client_requested_msize=8192 server_max_msize=4096 wire_tversion=8192 wire_rversion=4096 negotiated_msize=4096)
+INFO  1 MiB cat wall time: .014692388 s (client_requested_msize=8192 server_max_msize=4096 wire_tversion=8192 wire_rversion=4096 negotiated_msize=4096)
+PASS  dd bs=512 pattern md5
+PASS  dd bs=1M pattern md5
+PASS  dd bs=7 count=3 skip=2 (offset reads)
+== writes
+PASS  echo 1 > led
+PASS  led reads back 1
+PASS  echo 0 > led
+PASS  led reads back 0
+FAIL  echo 2 > led is rejected  [short write (RESULT v1 status=short stage=write wrote=0 want=2): not an errno refusal]
+PASS  led unchanged after bad write
+PASS  echo hello > scratch
+PASS  scratch reads back
+PASS  overwrite shorter (O_TRUNC)
+PASS  scratch after truncating rewrite
+PASS  append >> scratch
+INFO  scratch after append: hi|more|
+PASS  dd 16 KiB into scratch
+PASS  16 KiB scratch round trip
+FAIL  write at scratch capacity  [short write (RESULT v1 status=short stage=pwrite wrote=0 want=4096): not an errno refusal]
+PASS  write to sink
+== rejected writes leave state unchanged
+FAIL  rejected led write '11'  [short write (RESULT v1 status=short stage=write wrote=0 want=2): not an errno refusal]
+FAIL  rejected led write 'x'  [short write (RESULT v1 status=short stage=write wrote=0 want=1): not an errno refusal]
+FAIL  rejected led write '10'  [short write (RESULT v1 status=short stage=write wrote=0 want=2): not an errno refusal]
+FAIL  rejected led write '1\n\n'  [short write (RESULT v1 status=short stage=write wrote=0 want=3): not an errno refusal]
+PASS  empty rewrite of led is accepted (open O_TRUNC, no data)
+PASS  led still 1 after rejected writes
+PASS  scratch unchanged after write at capacity
+PASS  version unchanged after refused write
+== directories
+PASS  cd gpio; ls ..
+PASS  pwd in gpio
+PASS  cd ../gpio/..
+PASS  cd .. above mount root
+PASS  path with .. in the middle
+PASS  cd into a file  (stage=chdir errno=ENOTDIR, server: -)
+PASS  stat missing file  (stage=stat errno=ENOENT, server: -)
+== permissions (as user)
+PASS  write to read-only file  (stage=open errno=EACCES, server: -)
+PASS  read 0600 file  (stage=open errno=EACCES, server: -)
+PASS  list unsearchable dir  (stage=opendir errno=EACCES, server: -)
+PASS  read file in 0700 dir  (stage=open errno=EACCES, server: -)
+PASS  read a write-only file  (stage=open errno=EACCES, server: -)
+PASS  touch new file (create)  (stage=open errno=EACCES, server: -)
+PASS  mkdir  (stage=mkdir errno=EACCES, server: -)
+PASS  rm  (stage=unlink errno=EACCES, server: -)
+PASS  chmod  (stage=chmod errno=EPERM, server: -)
+== permissions (as root: kernel allows, the SERVER must refuse)
+PASS  root reads 0600 file  (stage=open errno=EACCES, server: *:permission denied)
+PASS  root lists unsearchable  (stage=opendir errno=EACCES, server: *:permission denied)
+PASS  root opens read-only file for writing  (stage=open errno=EACCES, server: *:permission denied)
+== fsync
+PASS  fsync on scratch (python os.fsync)
+PASS  dd conv=fsync
+INFO  fsync on a directory: OSError: [Errno 22] Invalid argument (EINVAL comes from the kernel: v9fs directories have no fsync op)
+== repeated and concurrent access
+PASS  300 sequential cats
+PASS  100 sequential ls -l
+PASS  8 parallel workers x 100 rounds, no errors
+PASS  4 parallel 1 MiB reads agree
+PASS  parallel read content is right
+== FID peak
+INFO  status before: up=00000004s conns=01 wait=00 fidpeak=012 frames=000000040948
+INFO  descriptor #57 failed: [Errno 24] Too many open files: '/mnt/e9p/gpio/led'
+INFO  status unreadable while the fid table is full: [Errno 24] Too many open files: '/mnt/e9p/status'
+INFO  status after closing:    up=00000004s conns=01 wait=00 fidpeak=064 frames=000000041150
+PASS  mount still healthy after fid pressure
+== tail
+INFO  tail /mnt/e9p/version -> 'embedded-9p synth 0|'
+INFO  tail -n 1 /mnt/e9p/version -> 'embedded-9p synth 0|'
+INFO  tail -c 5 /mnt/e9p/version -> 'th 0|'
+INFO  tail /mnt/e9p/status -> 'up=00000004s conns=01 wait=00 fidpeak=064 frames=000000041209|'
+INFO  tail -n 1 /mnt/e9p/scratch -> 'c|'
+INFO  tail -n 2 /mnt/e9p/scratch -> 'b|c|'
+INFO  tail -c 3 /mnt/e9p/scratch -> '|c|'
+INFO  tail -n +2 /mnt/e9p/scratch -> 'b|c|'
+INFO  tail -c +1 /mnt/e9p/version -> 'embedded-9p synth 0|'
+INFO  tail -f version (3 s) -> 'embedded-9p synth 0|'
+INFO  tail -F status (3 s) -> 'up=00000007s conns=01 wait=00 fidpeak=064 frames=000000041277|'
+INFO  final status: up=00000010s conns=01 wait=00 fidpeak=064 frames=000000041293
+== umount / remount x20
+PASS  umount
+PASS  our mount is gone
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+INFO  acquired mount /mnt/e9p (identity 285:0:50:9p)
+PASS  20 mount/read/umount cycles
+
+RESULT: 65 passed, 6 failed
