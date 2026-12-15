@@ -229,15 +229,17 @@ queued, applied, refused, retried and failed are all visible:
 * `led` write `0`, `1`, optionally followed by `\n`: anything else is `Rerror`
   and changes nothing. The write only records the request.
 * `e9p_board_poll()` runs on the server task after each engine step, outside
-  any 9P callback. The port's answer is one of: applied (`APPLY_OK`); not now,
+  any 9P callback. The port's answer is one of: started (`APPLY_PENDING`: the
+  value is remembered, nothing else starts until `apply_poll` reports OK or
+  FAILED, and only that outcome changes `applied`); applied (`APPLY_OK`); not now,
   rate limit (`APPLY_RETRY`: stays pending, not counted); refused before
   touching the output (`APPLY_REFUSED`: counted in `ap_rej`, applied layer
   unchanged, not retried); tried and failed (`APPLY_FAILED`: counted, applied
   becomes `?`, not retried silently).
-* The status line carries all three layers: `led_req= led_app= led_cnf=` plus
-  `ap_rej`. A disagreement between applied and confirmed (a stuck output seen by
+* The status line carries all three layers: `led_req= led_app= led_cnf=`, the
+  output health `out=` and `ap_rej`. A disagreement between applied and confirmed (a stuck output seen by
   a sensor) is visible side by side.
-* States and `status` have fixed width (2 and 90 bytes), so `stat` length and
+* States and `status` have fixed width (2 and 96 bytes), so `stat` length and
   `read` agree (semantics.md, "Resource kinds and length"). `version` is finite
   text of exact length. `led` is `E9P_NF_CMD` (truncate to 0 is a no-op);
   read-only files refuse truncation, `led_applied` and `led_requested` are 0444.
@@ -263,7 +265,7 @@ LED"), not code:
 | `E9P_LED_ON_R/G/B` | 255, 255, 255 | the colour of logical "on" before the cap |
 | `E9P_LED_BRIGHTNESS_CAP` | 16 | ceiling for every channel; 0 refuses every "on" |
 | `E9P_LED_MIN_INTERVAL_MS` | 20 | between frames; never below 1 ms in code |
-| `E9P_LED_TX_TIMEOUT_MS` | 20 | bounds one transmission (a frame takes about 40 us) |
+| `E9P_LED_TX_TIMEOUT_MS` | 20 | submission to observed completion; exceeded = isolated until reboot |
 
 Interlocks, all in the portable code and tested on the host:
 
@@ -275,8 +277,33 @@ Interlocks, all in the portable code and tested on the host:
   is never driven.
 * The pin and the RMT channel are **not touched until the first request**:
   booting the image drives nothing.
-* Brightness cap, frame spacing (which also guarantees the reset time: 50 us
-  to 280 us depending on the datasheet revision) and a bounded transmission.
+* Brightness cap, frame spacing from the observed completion (which also
+  guarantees the reset time: 50 us to 280 us depending on the datasheet
+  revision).
+* **Transmission (M003-D).** The frame lives in the static `e9p_ws2812` object
+  (internal RAM, never a stack) and is written only when nothing is in flight.
+  `rmt_transmit()` is always called with `queue_nonblocking = 1` on a channel of
+  `trans_queue_depth = 1`, and never while a transmission is pending, so it
+  cannot wait. `rmt_tx_wait_all_done()` is not used: the `on_trans_done`
+  interrupt callback counts completions and the server task polls the count.
+  The completion of transmission *n* can only finish application *n*; a newer
+  request waits and is sent afterwards.
+* **Isolation.** A transmission not seen complete `E9P_LED_TX_TIMEOUT_MS` (20)
+  after submission, a failed submission, a channel that cannot be created, or a
+  completion count out of step isolates the LED output **until reboot**:
+  nothing more is submitted, the channel is neither disabled nor deleted nor
+  reused (the driver may still own the descriptor and the buffer, which stays as
+  it was), every later request is refused and counted (`ap_rej`), `led_applied`
+  is `?`, `status` shows `out=I`, and the log has one `ISOLATED` error line. A
+  completion arriving after that is counted as late, logged once as a warning,
+  and changes nothing. There is no automatic recovery, by choice: a safe reuse
+  of the channel would need proof that the driver released the descriptor.
+* **Timing of the check.** Timeout and completion are judged when the server
+  loop polls the board, at most one loop period apart (250 ms idle, 100 ms with
+  a timer armed). A timeout is therefore detected 20 ms to about 270 ms after
+  submission; a completion that is already there when the loop looks is
+  accepted even if the loop looked late. `status` shows `out=P` while a frame is
+  in flight, `U` when usable, `I` when isolated, `-` with no output.
 * Timing: RMT at 10 MHz, 0.4/0.8 us and 0.8/0.4 us per bit, line idle low. These
   are the nominal WS2812B values as I know them; the datasheet could not be read
   here (the linked file is a PDF) and the part on the board is unconfirmed. The
@@ -288,6 +315,20 @@ used (`rmt_new_tx_channel`, `rmt_new_bytes_encoder`, `rmt_transmit`,
 both). A later independent confirmation (light sensor, camera, attested
 observation) plugs in as `confirm_led` of another port, without touching the
 provider: see the proposal in `coordination/proposals/`.
+
+Host tests of the real adapter: `embedded/tests/test_led_adapter.c` compiles
+`components/e9p_led/e9p_led.c` unchanged against fake ESP-IDF headers
+(`tests/fake_idf/`) and a fake RMT driver (`tests/fake_rmt.c`) that models one
+descriptor, blocking when `queue_nonblocking` is 0, and completion by
+interrupt. Cases: normal cycle, timeout followed by OFF, a completion that never
+comes (8 minutes of polls), a late completion after isolation, a completion
+inside the window with a newer request waiting, each creation step failing
+(no leak, no retry), a submission failure, a completion count out of step, and
+9P traffic answered on every poll while the output is wedged. It checks that
+nothing can block, that the payload is the persistent frame, that the buffer is
+never changed while the driver may read it (ASan with stack-use-after-return
+detection catches a dangling payload), and the counters and log lines. It
+cannot show what the real peripheral does.
 
 Host tests: `embedded/tests/test_board.c` (the three layers with and without a
 sensor, refusal vs failure vs retry, stuck output, invalid writes, fixed
