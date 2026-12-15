@@ -54,7 +54,7 @@ int e9p_ws2812_init(e9p_ws2812 *w, const e9p_ws2812_cfg *cfg,
                     const e9p_ws2812_hw *hw, uint64_t (*now_ms)(void *ctx),
                     void *now_ctx)
 {
-    if (!w || !cfg || !hw || !hw->transmit || !now_ms ||
+    if (!w || !cfg || !hw || !hw->submit || !hw->completions || !now_ms ||
         (unsigned)cfg->order >= N_ORDERS)
         return -1;
     memset(w, 0, sizeof *w);
@@ -63,35 +63,108 @@ int e9p_ws2812_init(e9p_ws2812 *w, const e9p_ws2812_cfg *cfg,
      * datasheet revisions say 280 us): never allow less than 1 ms. */
     if (w->cfg.min_interval_ms < 1)
         w->cfg.min_interval_ms = 1;
+    if (w->cfg.tx_timeout_ms < 1)
+        w->cfg.tx_timeout_ms = 1;
     w->hw = *hw;
     w->now_ms = now_ms;
     w->now_ctx = now_ctx;
+    w->state = E9P_WS_IDLE;
     return 0;
+}
+
+static uint64_t now(const e9p_ws2812 *w)
+{
+    return w->now_ms(w->now_ctx);
+}
+
+static void isolate(e9p_ws2812 *w, e9p_ws_event why, uint32_t detail)
+{
+    w->state = E9P_WS_ISOLATED;
+    w->isolated_by = why;
+    w->frames_failed++;
+    if (w->on_event)
+        w->on_event(w->event_ctx, why, detail);
 }
 
 int e9p_ws2812_apply(void *ctx, int on)
 {
     e9p_ws2812 *w = ctx;
-    uint8_t frame[3];
-    uint64_t now;
+    uint64_t t;
     /* Interlocks first, before the output is touched. */
+    if (w->state == E9P_WS_ISOLATED)
+        return E9P_BOARD_APPLY_REFUSED;
+    if (w->state == E9P_WS_PENDING)
+        return E9P_BOARD_APPLY_RETRY; /* the board never asks; defensive */
     if (!e9p_ws2812_pin_allowed(w->cfg.gpio))
         return E9P_BOARD_APPLY_REFUSED;
     if (w->cfg.cap == 0 && on)
         return E9P_BOARD_APPLY_REFUSED; /* a lit command that cannot light */
-    now = w->now_ms(w->now_ctx);
-    if (w->have_last && now >= w->last_ms &&
-        now - w->last_ms < w->cfg.min_interval_ms)
+    t = now(w);
+    if (w->have_last && t >= w->last_ms &&
+        t - w->last_ms < w->cfg.min_interval_ms)
         return E9P_BOARD_APPLY_RETRY;
-    e9p_ws2812_frame(&w->cfg, on, frame);
-    if (w->hw.transmit(w->hw.ctx, w->cfg.gpio, frame, sizeof frame) != 0) {
-        w->frames_failed++;
+    /* The buffer is written only here, with nothing in flight. */
+    e9p_ws2812_frame(&w->cfg, on, w->frame);
+    w->seen = w->hw.completions(w->hw.ctx);
+    if (w->seen != w->submitted) {
+        isolate(w, E9P_WS_EV_ISOLATED_COUNT, w->seen);
+        return E9P_BOARD_APPLY_REFUSED; /* nothing was sent */
+    }
+    if (w->hw.submit(w->hw.ctx, w->cfg.gpio, w->frame, sizeof w->frame) != 0) {
+        /* Not submitted, or unknown: the hardware may still hold the buffer.
+         * Isolate; never write the buffer or submit again. */
+        isolate(w, E9P_WS_EV_ISOLATED_SUBMIT, 0);
         return E9P_BOARD_APPLY_FAILED;
     }
-    w->frames_sent++;
-    w->have_last = 1;
-    w->last_ms = w->now_ms(w->now_ctx); /* dated when the frame completed */
-    return E9P_BOARD_APPLY_OK;
+    w->submitted++;
+    w->t_submit = now(w);
+    w->state = E9P_WS_PENDING;
+    return E9P_BOARD_APPLY_PENDING;
+}
+
+int e9p_ws2812_apply_poll(void *ctx)
+{
+    e9p_ws2812 *w = ctx;
+    uint32_t c;
+    uint64_t t;
+    if (w->state != E9P_WS_PENDING)
+        return E9P_BOARD_APPLY_FAILED; /* nothing of ours in flight */
+    c = w->hw.completions(w->hw.ctx);
+    if (c == w->submitted) {           /* exactly transmission #submitted */
+        w->seen = c;
+        w->state = E9P_WS_IDLE;
+        w->frames_sent++;
+        w->have_last = 1;
+        w->last_ms = now(w);           /* spacing from the observed end */
+        return E9P_BOARD_APPLY_OK;
+    }
+    if (c != w->submitted - 1u) {      /* moved by more than one, or back */
+        isolate(w, E9P_WS_EV_ISOLATED_COUNT, c);
+        w->seen = c;
+        return E9P_BOARD_APPLY_FAILED;
+    }
+    t = now(w);
+    if (t >= w->t_submit && t - w->t_submit >= w->cfg.tx_timeout_ms) {
+        isolate(w, E9P_WS_EV_ISOLATED_TIMEOUT, (uint32_t)(t - w->t_submit));
+        return E9P_BOARD_APPLY_FAILED;
+    }
+    return E9P_BOARD_APPLY_PENDING;
+}
+
+int e9p_ws2812_output_state(void *ctx)
+{
+    e9p_ws2812 *w = ctx;
+    if (w->state == E9P_WS_ISOLATED) {
+        uint32_t c = w->hw.completions(w->hw.ctx);
+        if (c != w->seen) {            /* a completion after we gave up */
+            w->late_completions += c - w->seen;
+            w->seen = c;
+            if (w->on_event)
+                w->on_event(w->event_ctx, E9P_WS_EV_LATE_COMPLETION, c);
+        }
+        return E9P_BOARD_OUT_ISOLATED;
+    }
+    return E9P_BOARD_OUT_UP;
 }
 
 static uint64_t port_now(void *ctx)
@@ -106,6 +179,8 @@ e9p_board_port e9p_ws2812_port(e9p_ws2812 *w)
     memset(&p, 0, sizeof p);
     p.ctx = w;
     p.apply_led = e9p_ws2812_apply;
+    p.apply_poll = e9p_ws2812_apply_poll;
+    p.output_state = e9p_ws2812_output_state;
     p.confirm_led = NULL;     /* a WS2812 has no read-back: unknown, always */
     p.observe_button = NULL;  /* no verified input pin in this stage        */
     p.now_ms = port_now;

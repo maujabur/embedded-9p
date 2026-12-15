@@ -27,6 +27,10 @@
  *              the onboard WS2812 has no read-back, so a completed
  *              transmission is never optical confirmation.
  *
+ * An application may be asynchronous (E9P_BOARD_APPLY_PENDING): it is then
+ * remembered with the value it carries, no other is started while it is in
+ * flight, and only its own outcome can change `applied`. A newer request waits.
+ *
  * The request reaches the port, and the layers are refreshed, in
  * e9p_board_poll(), which the application calls from its main loop, outside any
  * 9P callback. A confirmation is never read in the same poll that applied a
@@ -49,27 +53,44 @@ extern "C" {
 #endif
 
 #define E9P_BOARD_VERSION_MAX 192u
-#define E9P_BOARD_STATUS_LEN 90u /* fixed width of the status text */
+#define E9P_BOARD_STATUS_LEN 96u /* fixed width of the status text */
 
-/* Result of apply_led. */
+/* Result of apply_led and apply_poll. */
 #define E9P_BOARD_APPLY_OK 0       /* applied: the output finished the command */
 #define E9P_BOARD_APPLY_RETRY 1    /* not now (rate limit): ask again next poll;
                                       not counted, the request stays pending  */
+#define E9P_BOARD_APPLY_PENDING 2  /* submitted, not finished yet: the board
+                                      asks apply_poll on the next polls. The
+                                      value submitted is remembered, so a later
+                                      completion is attributed to THAT value,
+                                      never to a newer request (M003-D)       */
 #define E9P_BOARD_APPLY_REFUSED (-1) /* refused BEFORE touching the output (an
-                                      interlock); counted, not retried; the
-                                      applied layer keeps its value           */
-#define E9P_BOARD_APPLY_FAILED (-2)  /* tried and failed: the output may be in
-                                      any state; counted, not retried; applied
-                                      becomes unknown                         */
+                                      interlock, an isolated peripheral);
+                                      counted, not retried; the applied layer
+                                      keeps its value                         */
+#define E9P_BOARD_APPLY_FAILED (-2)  /* tried and failed (including a timeout):
+                                      the output may be in any state; counted,
+                                      not retried; applied becomes unknown    */
+
+/* Health of the output, for diagnostics (the `out=` field of status). */
+#define E9P_BOARD_OUT_NONE 0     /* no output_state callback: '-'          */
+#define E9P_BOARD_OUT_UP 1       /* usable: 'U' (or 'P' while in flight)   */
+#define E9P_BOARD_OUT_ISOLATED 2 /* unavailable until reboot: 'I'          */
 
 /* Hardware (or simulation) behind the logical names. Called ONLY from
- * e9p_board_poll(), never from a 9P callback. All members optional except
- * now_ms. */
+ * e9p_board_poll(), never from a 9P callback. None of them may block. All
+ * members optional except now_ms; apply_poll is required if apply_led can
+ * return E9P_BOARD_APPLY_PENDING. */
 typedef struct e9p_board_port {
     void *ctx;
-    /* Drive the output; returns E9P_BOARD_APPLY_*. May block briefly (bounded
-     * by the port), which is why it is never called from a 9P callback. */
+    /* Start (or perform) the output; returns E9P_BOARD_APPLY_*. */
     int (*apply_led)(void *ctx, int on);
+    /* Outcome of the application in flight: OK, PENDING or FAILED. Called
+     * only while one is in flight; the port decides the timeout. */
+    int (*apply_poll)(void *ctx);
+    /* E9P_BOARD_OUT_*. Called on every poll (lets the port notice, for
+     * instance, a completion that arrives after it gave up). */
+    int (*output_state)(void *ctx);
     /* INDEPENDENT physical confirmation of the light: 1, 0, or -1 unknown.
      * NULL = unknown. It must not be derived from the command. */
     int (*confirm_led)(void *ctx);
@@ -93,7 +114,10 @@ typedef struct e9p_board {
     int8_t app_led;      /* -1 unknown, else 0/1: last completed application */
     int8_t conf_led;     /* -1 unknown, else 0/1: independent confirmation  */
     int8_t obs_button;   /* -1 unknown, else 0/1                           */
-    uint8_t apply_pending;
+    uint8_t apply_pending;  /* a request waits to be submitted            */
+    uint8_t inflight;       /* an application is in flight (PENDING)      */
+    int8_t inflight_val;    /* the value that application carries          */
+    uint8_t out_state;      /* E9P_BOARD_OUT_*, refreshed every poll        */
     uint32_t writes_ok, writes_bad, apply_refused, apply_retries;
     uint16_t version_len;
     char version_text[E9P_BOARD_VERSION_MAX];
@@ -128,6 +152,12 @@ typedef struct e9p_board_sim {
     int fail_led;                   /* test aid: the output attempt fails      */
     int stuck_led;                  /* test aid: output ignores commands       */
     int retry_n;                    /* test aid: next N applies answer RETRY   */
+    int async;                      /* test aid: apply answers PENDING; the
+                                       application finishes when `complete` is
+                                       set (OK) or `fail_pending` (FAILED)     */
+    int complete, fail_pending;
+    int pending_on;                 /* value of the application in flight     */
+    int isolated;                   /* test aid: output_state reports ISOLATED */
 } e9p_board_sim;
 
 /* Build a port backed by `sim`. The sim must outlive the port. */

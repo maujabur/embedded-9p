@@ -138,8 +138,8 @@ fi
 walk 1 6 50 status; expect "Rwalk status" 111 50; open_ro 6 51; read_all 6 52
 stat_len 6 54; chk "status stat length equals the bytes read" "$SLEN" "$COUNT"
 if [ "$profile" = board ]; then
-    chk "status length" "$COUNT" 90
-    [[ "$DATA" =~ ^up=[0-9]{8}s\ led_req=[01?]\ led_app=[01?]\ led_cnf=[01?]\ btn=[01?]\ wr_ok=[0-9]{6}\ wr_bad=[0-9]{6}\ ap_rej=[0-9]{6}$'\n'$ ]] && pass || fail "status format: '$(printf '%s' "$DATA" | tr -c '[:print:]' '?')'"
+    chk "status length" "$COUNT" 96
+    [[ "$DATA" =~ ^up=[0-9]{8}s\ led_req=[01?]\ led_app=[01?]\ led_cnf=[01?]\ out=[UPI-]\ btn=[01?]\ wr_ok=[0-9]{6}\ wr_bad=[0-9]{6}\ ap_rej=[0-9]{6}$'\n'$ ]] && pass || fail "status format: '$(printf '%s' "$DATA" | tr -c '[:print:]' '?')'"
 fi
 clunk 6 56
 

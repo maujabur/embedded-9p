@@ -104,6 +104,10 @@ size_t e9p_board_status_text(const e9p_board *b, char *out_buf)
     put_c(&o, state_char(b->app_led));
     put_s(&o, " led_cnf=");
     put_c(&o, state_char(b->conf_led));
+    put_s(&o, " out=");
+    put_c(&o, b->out_state == E9P_BOARD_OUT_ISOLATED ? 'I'
+            : b->inflight ? 'P'
+            : b->out_state == E9P_BOARD_OUT_UP ? 'U' : '-');
     put_s(&o, " btn=");
     put_c(&o, state_char(b->obs_button));
     put_s(&o, " wr_ok=");
@@ -244,7 +248,23 @@ int e9p_board_init(e9p_board *b, const e9p_board_port *port,
 void e9p_board_poll(e9p_board *b)
 {
     int applied_now = 0;
-    if (b->apply_pending) {
+    /* 1. The application in flight, if any: only ITS outcome can change the
+     * applied layer, and it carries the value it was started with. */
+    if (b->inflight) {
+        int rc = b->port.apply_poll ? b->port.apply_poll(b->port.ctx)
+                                    : E9P_BOARD_APPLY_FAILED;
+        if (rc == E9P_BOARD_APPLY_OK) {
+            b->inflight = 0;
+            b->app_led = b->inflight_val;
+            applied_now = 1;
+        } else if (rc != E9P_BOARD_APPLY_PENDING) {
+            b->inflight = 0;          /* failed or timed out */
+            b->apply_refused++;
+            b->app_led = -1;          /* the output may be in any state */
+        }
+    }
+    /* 2. Start the newest request, never while another is in flight. */
+    if (!b->inflight && b->apply_pending) {
         if (!b->port.apply_led) {
             b->apply_pending = 0; /* no output: the request stays unapplied */
         } else {
@@ -253,19 +273,28 @@ void e9p_board_poll(e9p_board *b)
                 b->apply_pending = 0;
                 b->app_led = b->req_led;
                 applied_now = 1;
+            } else if (rc == E9P_BOARD_APPLY_PENDING && b->port.apply_poll) {
+                b->apply_pending = 0;
+                b->inflight = 1;
+                b->inflight_val = b->req_led;
             } else if (rc == E9P_BOARD_APPLY_RETRY) {
                 b->apply_retries++; /* stays pending; not an error */
             } else {
                 b->apply_pending = 0; /* not retried silently */
                 b->apply_refused++;
-                if (rc == E9P_BOARD_APPLY_FAILED)
-                    b->app_led = -1; /* the output may be in any state */
+                if (rc != E9P_BOARD_APPLY_REFUSED)
+                    b->app_led = -1; /* failed, or PENDING without a way to
+                                        learn the outcome: unknown */
             }
         }
     }
-    /* Confirmation comes from an independent path and is never read in the
-     * poll that applied a command (a stale value must not pass for it). */
-    if (applied_now)
+    b->out_state = (uint8_t)(b->port.output_state
+                                 ? b->port.output_state(b->port.ctx)
+                                 : E9P_BOARD_OUT_NONE);
+    /* Confirmation comes from an independent path, is never read in the poll
+     * that completed an application, nor while one is in flight (the output
+     * is changing), so a stale value cannot pass for the new command. */
+    if (applied_now || b->inflight)
         b->conf_led = -1;
     else
         b->conf_led = (int8_t)(b->port.confirm_led
@@ -283,13 +312,36 @@ static int sim_apply(void *ctx, int on)
         s->retry_n--;
         return E9P_BOARD_APPLY_RETRY;
     }
-    if (s->refuse_led)
+    if (s->refuse_led || s->isolated)
         return E9P_BOARD_APPLY_REFUSED;
     if (s->fail_led)
         return E9P_BOARD_APPLY_FAILED;
+    if (s->async) {
+        s->pending_on = on ? 1 : 0;
+        s->complete = s->fail_pending = 0;
+        return E9P_BOARD_APPLY_PENDING;
+    }
     if (!s->stuck_led)
         s->led = on ? 1 : 0;
     return E9P_BOARD_APPLY_OK;
+}
+
+static int sim_apply_poll(void *ctx)
+{
+    e9p_board_sim *s = ctx;
+    if (s->fail_pending)
+        return E9P_BOARD_APPLY_FAILED;
+    if (!s->complete)
+        return E9P_BOARD_APPLY_PENDING;
+    if (!s->stuck_led)
+        s->led = s->pending_on;
+    return E9P_BOARD_APPLY_OK;
+}
+
+static int sim_output_state(void *ctx)
+{
+    return ((e9p_board_sim *)ctx)->isolated ? E9P_BOARD_OUT_ISOLATED
+                                            : E9P_BOARD_OUT_UP;
 }
 
 static int sim_confirm(void *ctx)
@@ -312,8 +364,11 @@ static uint64_t sim_now(void *ctx)
 e9p_board_port e9p_board_sim_port(e9p_board_sim *sim)
 {
     e9p_board_port p;
+    memset(&p, 0, sizeof p);
     p.ctx = sim;
     p.apply_led = sim_apply;
+    p.apply_poll = sim_apply_poll;
+    p.output_state = sim_output_state;
     p.confirm_led = sim_confirm;
     p.observe_button = sim_obs_button;
     p.now_ms = sim_now;

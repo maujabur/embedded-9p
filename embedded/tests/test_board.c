@@ -152,18 +152,20 @@ static void test_status_fixed_width(void)
     CHECK(a[E9P_BOARD_STATUS_LEN - 1] == '\n');
     for (i = 0; i + 1 < E9P_BOARD_STATUS_LEN; i++)
         CHECK(a[i] != '\n' && a[i] != '\0');
-    CHECK(memcmp(a, "up=00000000s led_req=? led_app=? led_cnf=? btn=? wr_ok=000000 "
-                    "wr_bad=000000 ap_rej=000000\n", 90) == 0);
+    CHECK(memcmp(a, "up=00000000s led_req=? led_app=? led_cnf=? out=U btn=? wr_ok=000000 "
+                    "wr_bad=000000 ap_rej=000000\n", 96) != 0); /* before any poll: '-' */
+    CHECK(memcmp(a, "up=00000000s led_req=? led_app=? led_cnf=? out=- btn=? wr_ok=000000 "
+                    "wr_bad=000000 ap_rej=000000\n", 96) == 0);
     g_now += 123456789ull * 1000u; /* uptime wraps inside its field */
     board.writes_ok = 4000000123u;
     board.apply_refused = 7;
     sim.button = 1;
     e9p_board_poll(&board);
     CHECK(e9p_board_status_text(&board, c) == E9P_BOARD_STATUS_LEN);
-    CHECK(memcmp(c, "up=23456789s led_req=? led_app=? led_cnf=? btn=1 wr_ok=000123 "
-                    "wr_bad=000000 ap_rej=000007\n", 90) == 0);
+    CHECK(memcmp(c, "up=23456789s led_req=? led_app=? led_cnf=? out=U btn=1 wr_ok=000123 "
+                    "wr_bad=000000 ap_rej=000007\n", 96) == 0);
     /* stat length and read length agree */
-    CHECK(e9p_board_provider.length(&board, &e9p_board_provider.nodes[2]) == 90);
+    CHECK(e9p_board_provider.length(&board, &e9p_board_provider.nodes[2]) == 96);
 }
 
 /* The three layers move independently, and `led` is only ever confirmation. */
@@ -294,7 +296,7 @@ static void test_interlock_refusal_is_visible(void)
     CHECK(board.apply_refused == 1);
     e9p_board_status_text(&board, s);
     CHECK(memcmp(s + 12, " led_req=1 led_app=? led_cnf=?", 30) == 0);
-    CHECK(memcmp(s + 75, " ap_rej=000001\n", 15) == 0);
+    CHECK(memcmp(s + 81, " ap_rej=000001\n", 15) == 0);
     /* a refusal BEFORE touching the output leaves the applied layer alone */
     sim.refuse_led = 0;
     CHECK(write_led(2, "0\n", 2) == 119);
@@ -343,6 +345,74 @@ static void test_busy_port_keeps_the_request_pending(void)
     e9p_board_poll(&board);               /* the third try goes through */
     CHECK(read_all(4, b, sizeof b) == 2 && b[0] == '1');
     CHECK(board.apply_retries == 2 && board.apply_pending == 0);
+}
+
+/* Asynchronous application: the in-flight value is credited, never a newer
+ * request; nothing else starts while one is in flight; confirmation is not
+ * read while the output is changing. */
+static void test_async_application_attribution(void)
+{
+    char b[8], s[E9P_BOARD_STATUS_LEN];
+    uint32_t d = 0;
+    setup();
+    sim.async = 1;
+    sim.sensor = 1;
+    mount_to(&d);
+    CHECK(open_path(2, "gpio", "led", 2) == 0);
+    CHECK(open_path(4, "gpio", "led_applied", 0) == 0);
+    CHECK(write_led(2, "1\n", 2) == 119);
+    e9p_board_poll(&board);
+    CHECK(board.inflight == 1 && sim.pending_on == 1);
+    e9p_board_status_text(&board, s);
+    CHECK(memcmp(s + 42, " out=P", 6) == 0);
+    CHECK(write_led(2, "0\n", 2) == 119);       /* newer request while in flight */
+    e9p_board_poll(&board);
+    CHECK(sim.pending_on == 1);                   /* not restarted */
+    CHECK(read_all(4, b, sizeof b) == 2 && b[0] == '?');
+    CHECK(read_all(2, b, sizeof b) == 2 && b[0] == '?'); /* changing: no reading */
+    sim.complete = 1;
+    e9p_board_poll(&board);                       /* ON completes ... */
+    CHECK(read_all(4, b, sizeof b) == 2 && b[0] == '1'); /* ... credited as ON */
+    /* the same poll starts the waiting OFF (the sim has no spacing) */
+    CHECK(board.inflight == 1 && board.apply_pending == 0 && sim.pending_on == 0);
+    CHECK(read_all(4, b, sizeof b) == 2 && b[0] == '1');
+    sim.complete = 1;
+    e9p_board_poll(&board);
+    CHECK(read_all(4, b, sizeof b) == 2 && b[0] == '0');
+    e9p_board_poll(&board);
+    CHECK(read_all(2, b, sizeof b) == 2 && b[0] == '0'); /* sensor agrees */
+    /* an in-flight application that fails: unknown, counted, not retried */
+    CHECK(write_led(2, "1\n", 2) == 119);
+    e9p_board_poll(&board);
+    sim.fail_pending = 1;
+    e9p_board_poll(&board);
+    CHECK(read_all(4, b, sizeof b) == 2 && b[0] == '?');
+    CHECK(board.apply_refused == 1 && board.inflight == 0 && board.apply_pending == 0);
+    /* isolated output: refused, visible */
+    sim.isolated = 1;
+    CHECK(write_led(2, "0\n", 2) == 119);
+    e9p_board_poll(&board);
+    CHECK(board.apply_refused == 2);
+    e9p_board_status_text(&board, s);
+    CHECK(memcmp(s + 42, " out=I", 6) == 0);
+}
+
+/* A port that says PENDING but has no way to report the outcome. */
+static int pend_only(void *ctx, int on) { (void)ctx; (void)on; return E9P_BOARD_APPLY_PENDING; }
+static void test_pending_without_poll_is_a_failure(void)
+{
+    e9p_board_port port;
+    e9p_board_info info;
+    setup();
+    port = e9p_board_sim_port(&sim);
+    port.apply_led = pend_only;
+    port.apply_poll = NULL;
+    info.fw_version = "x"; info.sdk_version = "y"; info.msize = 4096; info.max_fids = 16;
+    CHECK(e9p_board_init(&board, &port, &info) == 0);
+    board.req_led = 1;
+    board.apply_pending = 1;
+    e9p_board_poll(&board);
+    CHECK(board.inflight == 0 && board.app_led == -1 && board.apply_refused == 1);
 }
 
 static void test_button_and_unknown(void)
@@ -418,6 +488,8 @@ int main(void)
     test_interlock_refusal_is_visible();
     test_failed_output_makes_applied_unknown();
     test_busy_port_keeps_the_request_pending();
+    test_async_application_attribution();
+    test_pending_without_poll_is_a_failure();
     test_button_and_unknown();
     test_permissions_and_offsets();
     test_reset_releases();

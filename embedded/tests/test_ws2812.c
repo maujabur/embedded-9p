@@ -14,18 +14,19 @@ static int failures;
 static uint64_t g_now;
 static uint64_t clock_now(void *u) { (void)u; return g_now; }
 
-static struct { unsigned calls; int gpio; uint8_t bytes[8]; size_t n; int rc;
-                uint64_t adv; } hw;
-static int fake_tx(void *ctx, int gpio, const uint8_t *b, size_t n)
+static struct { unsigned calls; int gpio; const uint8_t *ptr; uint8_t bytes[8];
+                size_t n; int rc; uint32_t done; } hw;
+static int fake_submit(void *ctx, int gpio, const uint8_t *b, size_t n)
 {
     (void)ctx;
     hw.calls++;
     hw.gpio = gpio;
     hw.n = n;
+    hw.ptr = b;
     memcpy(hw.bytes, b, n < sizeof hw.bytes ? n : sizeof hw.bytes);
-    g_now += hw.adv;
     return hw.rc;
 }
+static uint32_t fake_done(void *ctx) { (void)ctx; return hw.done; }
 
 static e9p_ws2812_cfg base(void)
 {
@@ -35,18 +36,38 @@ static e9p_ws2812_cfg base(void)
     c.on_r = 255; c.on_g = 255; c.on_b = 255;
     c.cap = 16;
     c.min_interval_ms = 20;
+    c.tx_timeout_ms = 20;
     return c;
 }
 
 static e9p_ws2812 w;
+static unsigned events[8];
+static void on_ev(void *ctx, e9p_ws_event ev, uint32_t d)
+{
+    (void)ctx; (void)d;
+    events[ev]++;
+}
 static void setup(const e9p_ws2812_cfg *c)
 {
     e9p_ws2812_hw h;
     h.ctx = NULL;
-    h.transmit = fake_tx;
+    h.submit = fake_submit;
+    h.completions = fake_done;
     memset(&hw, 0, sizeof hw);
+    memset(events, 0, sizeof events);
     g_now = 1000;
     CHECK(e9p_ws2812_init(&w, c, &h, clock_now, NULL) == 0);
+    w.on_event = on_ev;
+}
+
+/* submit + complete one frame; returns the outcome */
+static int cycle(int on)
+{
+    int r = e9p_ws2812_apply(&w, on);
+    if (r != E9P_BOARD_APPLY_PENDING)
+        return r;
+    hw.done++;
+    return e9p_ws2812_apply_poll(&w);
 }
 
 static void test_pin_policy(void)
@@ -112,70 +133,127 @@ static void test_apply_policy(void)
 {
     e9p_ws2812_cfg c = base();
     setup(&c);
-    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_OK);
+    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_PENDING);
     CHECK(hw.calls == 1 && hw.gpio == 21 && hw.n == 3);
+    CHECK(hw.ptr == w.frame);                    /* the persistent buffer */
     CHECK(hw.bytes[0] == 16 && hw.bytes[1] == 16 && hw.bytes[2] == 16);
-    /* too soon: retry, and nothing is sent */
+    CHECK(w.state == E9P_WS_PENDING);
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_PENDING);
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_RETRY); /* one at a time */
+    CHECK(hw.calls == 1 && w.frame[0] == 16);    /* buffer untouched */
+    hw.done = 1;
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_OK);
+    CHECK(w.state == E9P_WS_IDLE && w.frames_sent == 1);
+    /* spacing from the observed completion */
     g_now += 19;
-    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_RETRY);
-    CHECK(hw.calls == 1);
-    g_now += 1;                                       /* exactly the interval */
-    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_OK);
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_RETRY && hw.calls == 1);
+    g_now += 1;
+    CHECK(cycle(0) == E9P_BOARD_APPLY_OK);
     CHECK(hw.calls == 2 && hw.bytes[0] == 0 && hw.bytes[1] == 0 && hw.bytes[2] == 0);
-    CHECK(w.frames_sent == 2);
+    CHECK(e9p_ws2812_output_state(&w) == E9P_BOARD_OUT_UP);
 
     /* a pin that is not allowed is refused BEFORE the output is touched */
     c.gpio = 19;
     setup(&c);
     CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_REFUSED);
     CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_REFUSED);
-    CHECK(hw.calls == 0);
+    CHECK(hw.calls == 0 && w.state == E9P_WS_IDLE);
 
     /* a cap of 0 refuses "on" (it cannot light) but off is allowed */
     c = base(); c.cap = 0;
     setup(&c);
     CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_REFUSED && hw.calls == 0);
-    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_OK && hw.calls == 1);
+    CHECK(cycle(0) == E9P_BOARD_APPLY_OK && hw.calls == 1);
 
-    /* a failed transmission: FAILED, and it does not start the interval */
+    /* the interval is measured from the observed END of the frame */
     c = base();
     setup(&c);
-    hw.rc = -1;
-    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_FAILED);
-    CHECK(w.frames_failed == 1 && w.frames_sent == 0);
-    hw.rc = 0;
-    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_OK);   /* no wait needed */
-    CHECK(hw.calls == 2);
-
-    /* the interval is measured from the END of the frame */
-    c = base();
-    setup(&c);
-    hw.adv = 15;                                      /* the frame takes 15 ms */
-    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_OK);
-    hw.adv = 0;
-    g_now += 19;                                      /* 34 ms since the start */
+    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_PENDING);
+    g_now += 15;                                /* completion seen 15 ms later */
+    hw.done = 1;
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_OK);
+    g_now += 19;
     CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_RETRY);
     g_now += 1;
-    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_OK);
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_PENDING);
 
     /* a clock that stepped backwards must not wedge the output */
     c = base();
     setup(&c);
-    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_OK);
+    CHECK(cycle(1) == E9P_BOARD_APPLY_OK);
     g_now -= 500;
-    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_OK);
+    CHECK(cycle(0) == E9P_BOARD_APPLY_OK);
+}
+
+static void test_timeout_isolates_for_good(void)
+{
+    e9p_ws2812_cfg c = base();
+    setup(&c);
+    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_PENDING);
+    g_now += 19;
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_PENDING);
+    g_now += 1;
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_FAILED);
+    CHECK(w.state == E9P_WS_ISOLATED && w.isolated_by == E9P_WS_EV_ISOLATED_TIMEOUT);
+    CHECK(events[E9P_WS_EV_ISOLATED_TIMEOUT] == 1 && w.frames_failed == 1);
+    CHECK(e9p_ws2812_output_state(&w) == E9P_BOARD_OUT_ISOLATED);
+    /* OFF afterwards: refused, nothing submitted, buffer as it was */
+    g_now += 1000;
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_REFUSED);
+    CHECK(hw.calls == 1 && w.frame[0] == 16 && w.frame[1] == 16 && w.frame[2] == 16);
+    /* a late completion: counted once, nothing else changes */
+    hw.done = 1;
+    CHECK(e9p_ws2812_output_state(&w) == E9P_BOARD_OUT_ISOLATED);
+    CHECK(e9p_ws2812_output_state(&w) == E9P_BOARD_OUT_ISOLATED);
+    CHECK(w.late_completions == 1 && events[E9P_WS_EV_LATE_COMPLETION] == 1);
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_REFUSED && hw.calls == 1);
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_FAILED); /* nothing ours */
+    /* a completion present when the board finally looks is accepted */
+    setup(&c);
+    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_PENDING);
+    hw.done = 1;
+    g_now += 250;                               /* the loop looked late */
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_OK);
+}
+
+static void test_submit_failure_and_count_anomalies(void)
+{
+    e9p_ws2812_cfg c = base();
+    setup(&c);
+    hw.rc = -1;
+    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_FAILED);
+    CHECK(w.state == E9P_WS_ISOLATED && events[E9P_WS_EV_ISOLATED_SUBMIT] == 1);
+    hw.rc = 0;
+    g_now += 100;
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_REFUSED && hw.calls == 1);
+    /* completion count jumps by two while pending */
+    setup(&c);
+    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_PENDING);
+    hw.done = 2;
+    CHECK(e9p_ws2812_apply_poll(&w) == E9P_BOARD_APPLY_FAILED);
+    CHECK(w.state == E9P_WS_ISOLATED && events[E9P_WS_EV_ISOLATED_COUNT] == 1);
+    CHECK(e9p_ws2812_output_state(&w) == E9P_BOARD_OUT_ISOLATED);
+    CHECK(w.late_completions == 0);             /* not mistaken for a late one */
+    /* a spurious completion while idle is caught before the next submit */
+    setup(&c);
+    CHECK(cycle(1) == E9P_BOARD_APPLY_OK);
+    hw.done++;
+    g_now += 20;
+    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_REFUSED);
+    CHECK(hw.calls == 1 && w.state == E9P_WS_ISOLATED);
 }
 
 static void test_interval_floor(void)
 {
     e9p_ws2812_cfg c = base();
     c.min_interval_ms = 0;                 /* asked for no spacing at all */
+    c.tx_timeout_ms = 0;
     setup(&c);
-    CHECK(w.cfg.min_interval_ms == 1);
-    CHECK(e9p_ws2812_apply(&w, 1) == E9P_BOARD_APPLY_OK);
+    CHECK(w.cfg.min_interval_ms == 1 && w.cfg.tx_timeout_ms == 1);
+    CHECK(cycle(1) == E9P_BOARD_APPLY_OK);
     CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_RETRY); /* same millisecond */
     g_now += 1;
-    CHECK(e9p_ws2812_apply(&w, 0) == E9P_BOARD_APPLY_OK);
+    CHECK(cycle(0) == E9P_BOARD_APPLY_OK);
 }
 
 static void test_init_validation(void)
@@ -183,15 +261,18 @@ static void test_init_validation(void)
     e9p_ws2812_cfg c = base();
     e9p_ws2812_hw h;
     e9p_ws2812 x;
-    h.ctx = NULL; h.transmit = fake_tx;
+    h.ctx = NULL; h.submit = fake_submit; h.completions = fake_done;
     CHECK(e9p_ws2812_init(&x, &c, &h, clock_now, NULL) == 0);
     CHECK(e9p_ws2812_init(NULL, &c, &h, clock_now, NULL) == -1);
     CHECK(e9p_ws2812_init(&x, NULL, &h, clock_now, NULL) == -1);
     CHECK(e9p_ws2812_init(&x, &c, NULL, clock_now, NULL) == -1);
     CHECK(e9p_ws2812_init(&x, &c, &h, NULL, NULL) == -1);
-    h.transmit = NULL;
+    h.submit = NULL;
     CHECK(e9p_ws2812_init(&x, &c, &h, clock_now, NULL) == -1);
-    h.transmit = fake_tx;
+    h.submit = fake_submit;
+    h.completions = NULL;
+    CHECK(e9p_ws2812_init(&x, &c, &h, clock_now, NULL) == -1);
+    h.completions = fake_done;
     c.order = (e9p_ws_order)6;
     CHECK(e9p_ws2812_init(&x, &c, &h, clock_now, NULL) == -1);
 }
@@ -204,40 +285,48 @@ static void test_through_the_board(void)
     e9p_board b;
     e9p_board_port p;
     e9p_board_info info;
+    const e9p_provider *pv = &e9p_board_provider;
+    uint8_t buf[4];
     int i;
     setup(&c);
     p = e9p_ws2812_port(&w);
     CHECK(p.confirm_led == NULL && p.observe_button == NULL);
+    CHECK(p.apply_poll != NULL && p.output_state != NULL);
     info.fw_version = "t"; info.sdk_version = "t"; info.msize = 4096; info.max_fids = 8;
     CHECK(e9p_board_init(&b, &p, &info) == 0);
-    {
-        const e9p_provider *pv = &e9p_board_provider;
-        uint8_t buf[4];
-        /* write through the provider callback, as the session would */
-        CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"1\n", 2) == 2);
-        CHECK(hw.calls == 0);                     /* the callback sent nothing */
+    CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"1\n", 2) == 2);
+    CHECK(hw.calls == 0);                     /* the callback sent nothing */
+    e9p_board_poll(&b);
+    CHECK(hw.calls == 1 && b.inflight == 1 && b.app_led == -1);
+    hw.done = 1;
+    e9p_board_poll(&b);
+    CHECK(b.req_led == 1 && b.app_led == 1 && b.conf_led == -1 && b.inflight == 0);
+    for (i = 0; i < 5; i++)
         e9p_board_poll(&b);
-        CHECK(hw.calls == 1);
-        CHECK(b.req_led == 1 && b.app_led == 1 && b.conf_led == -1);
-        for (i = 0; i < 5; i++)
-            e9p_board_poll(&b);
-        CHECK(b.conf_led == -1);                  /* never confirmed */
-        CHECK(pv->read(&b, &pv->nodes[4], 0, buf, 4) == 2 && buf[0] == '?');
-        CHECK(pv->read(&b, &pv->nodes[6], 0, buf, 4) == 2 && buf[0] == '1');
-        /* two quick writes: the second waits for the interval, in order */
-        CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"0", 1) == 1);
-        e9p_board_poll(&b);                       /* too soon: retried */
-        CHECK(b.apply_pending == 1 && b.app_led == 1 && b.apply_retries == 1);
-        g_now += 20;
-        e9p_board_poll(&b);
-        CHECK(b.apply_pending == 0 && b.app_led == 0 && hw.calls == 2);
-        /* failed transmission: applied becomes unknown */
-        g_now += 20;
-        hw.rc = -1;
-        CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"1", 1) == 1);
-        e9p_board_poll(&b);
-        CHECK(b.app_led == -1 && b.apply_refused == 1);
-    }
+    CHECK(b.conf_led == -1);                  /* never confirmed */
+    CHECK(pv->read(&b, &pv->nodes[4], 0, buf, 4) == 2 && buf[0] == '?');
+    CHECK(pv->read(&b, &pv->nodes[6], 0, buf, 4) == 2 && buf[0] == '1');
+    /* too soon: retried, in order */
+    CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"0", 1) == 1);
+    e9p_board_poll(&b);
+    CHECK(b.apply_pending == 1 && b.app_led == 1 && b.apply_retries == 1);
+    g_now += 20;
+    e9p_board_poll(&b);
+    CHECK(b.inflight == 1 && hw.calls == 2);
+    hw.done = 2;
+    e9p_board_poll(&b);
+    CHECK(b.app_led == 0);
+    /* timeout: applied unknown, isolated, then every request refused */
+    g_now += 20;
+    CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"1", 1) == 1);
+    e9p_board_poll(&b);
+    CHECK(b.inflight == 1);
+    g_now += 20;
+    e9p_board_poll(&b);
+    CHECK(b.app_led == -1 && b.apply_refused == 1 && b.out_state == E9P_BOARD_OUT_ISOLATED);
+    CHECK(pv->write(&b, &pv->nodes[4], 0, (const uint8_t *)"0", 1) == 1);
+    e9p_board_poll(&b);
+    CHECK(b.apply_refused == 2 && hw.calls == 3 && b.app_led == -1);
 }
 
 int main(void)
@@ -245,6 +334,8 @@ int main(void)
     test_pin_policy();
     test_frames_and_orders();
     test_apply_policy();
+    test_timeout_isolates_for_good();
+    test_submit_failure_and_count_anomalies();
     test_interval_floor();
     test_init_validation();
     test_through_the_board();
