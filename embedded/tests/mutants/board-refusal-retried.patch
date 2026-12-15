@@ -2,12 +2,12 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -238,7 +238,7 @@
-     if (b->apply_pending && b->port.apply_led) {
-         b->apply_pending = 0;
-         if (b->port.apply_led(b->port.ctx, b->req_led == 1) != 0)
--            b->apply_refused++;
-+            { b->apply_refused++; b->apply_pending = 1; }
-     } else {
-         b->apply_pending = 0; /* no output to drive: request stays unobserved */
-     }
+@@ -256,7 +256,7 @@
+             } else if (rc == E9P_BOARD_APPLY_RETRY) {
+                 b->apply_retries++; /* stays pending; not an error */
+             } else {
+-                b->apply_pending = 0; /* not retried silently */
++                b->apply_pending = 1;
+                 b->apply_refused++;
+                 if (rc == E9P_BOARD_APPLY_FAILED)
+                     b->app_led = -1; /* the output may be in any state */

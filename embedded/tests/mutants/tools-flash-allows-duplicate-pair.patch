@@ -1,0 +1,13 @@
+# mutant: flash.sh lets an address or file appear twice
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -86,8 +86,6 @@
+         "0x0 bootloader.bin"|"0x8000 partition-table.bin"|"0x10000 app.bin") ;;
+         *) die "image $name does not belong at address $off" ;;
+     esac
+-    [ -z "${seen[$off]+x}" ] || die "address $off appears twice"
+-    [ -z "${seen[$name]+x}" ] || die "image $name appears twice"
+     seen[$off]=1; seen[$name]=1
+     [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] || die "image $name missing or not a regular file"
+     [ "$(stat -c %s "$dir/$name")" = "$size" ] || die "size of $name differs from the manifest"

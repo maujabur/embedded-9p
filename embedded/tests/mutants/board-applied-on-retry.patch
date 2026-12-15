@@ -1,0 +1,13 @@
+# mutant: a RETRY is recorded as applied
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -254,7 +254,7 @@
+                 b->app_led = b->req_led;
+                 applied_now = 1;
+             } else if (rc == E9P_BOARD_APPLY_RETRY) {
+-                b->apply_retries++; /* stays pending; not an error */
++                b->apply_retries++; b->app_led = b->req_led;
+             } else {
+                 b->apply_pending = 0; /* not retried silently */
+                 b->apply_refused++;

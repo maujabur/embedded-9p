@@ -1,0 +1,13 @@
+# mutant: led (confirmed) returns the applied state: a finished transmission passes for confirmation
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -146,7 +146,7 @@
+         return slice(tmp, len, off, buf, count);
+     }
+     case N_LED: /* CONFIRMED, never the command or the application */
+-        two[0] = state_char(b->conf_led);
++        two[0] = state_char(b->app_led);
+         return slice(two, 2, off, buf, count);
+     case N_LED_REQ:
+         two[0] = state_char(b->req_led);

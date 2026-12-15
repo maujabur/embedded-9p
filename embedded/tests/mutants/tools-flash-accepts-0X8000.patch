@@ -1,0 +1,13 @@
+# mutant: flash.sh accepts a non-canonical offset spelling
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -79,7 +79,7 @@
+ declare -A seen=()
+ args=()
+ for f in "${files[@]}"; do
+-    [[ "$f" =~ ^(0x0|0x8000|0x10000)\ (bootloader\.bin|partition-table\.bin|app\.bin)\ ([0-9]+)\ ([0-9a-f]{64})$ ]] ||
++    [[ "$f" =~ ^(0x0|0[xX]8000|0x10000)\ (bootloader\.bin|partition-table\.bin|app\.bin)\ ([0-9]+)\ ([0-9a-f]{64})$ ]] ||
+         die "malformed or unexpected file entry (only the exact address/file pairs are accepted)"
+     off=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]}; size=${BASH_REMATCH[3]}; sum=${BASH_REMATCH[4]}
+     case "$off $name" in

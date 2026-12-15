@@ -1,0 +1,13 @@
+# mutant: led_applied is writable from 9P
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -14,7 +14,7 @@
+     [N_GPIO]    = {"gpio",          DIR_RX, N_ROOT, N_GPIO,    0},
+     [N_LED]     = {"led",           0666,   N_GPIO, N_LED,     E9P_NF_CMD},
+     [N_LED_REQ] = {"led_requested", 0444,   N_GPIO, N_LED_REQ, 0},
+-    [N_LED_APP] = {"led_applied",   0444,   N_GPIO, N_LED_APP, 0},
++    [N_LED_APP] = {"led_applied",   0666,   N_GPIO, N_LED_APP, 0},
+     [N_BUTTON]  = {"button",        0444,   N_GPIO, N_BUTTON,  0},
+ };
+ 

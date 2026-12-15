@@ -2,7 +2,7 @@
 # test: tools
 --- a/embedded/esp32/tools/flash.sh
 +++ b/embedded/esp32/tools/flash.sh
-@@ -126,6 +126,6 @@
+@@ -140,6 +140,6 @@
  [ "$busy" -eq 0 ] || die "another process holds $dev open"
  
  echo "EXECUTING: this resets the board and writes flash"

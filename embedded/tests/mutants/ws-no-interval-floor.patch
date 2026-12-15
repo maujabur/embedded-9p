@@ -1,0 +1,13 @@
+# mutant: an interval of 0 is accepted as 0
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -61,8 +61,6 @@
+     w->cfg = *cfg;
+     /* The low time between frames must exceed the longest WS2812 reset (some
+      * datasheet revisions say 280 us): never allow less than 1 ms. */
+-    if (w->cfg.min_interval_ms < 1)
+-        w->cfg.min_interval_ms = 1;
+     w->hw = *hw;
+     w->now_ms = now_ms;
+     w->now_ctx = now_ctx;

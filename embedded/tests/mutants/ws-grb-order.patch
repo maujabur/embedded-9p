@@ -1,0 +1,13 @@
+# mutant: GRB is sent as RGB
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -24,7 +24,7 @@
+ 
+ /* Position (0 = R, 1 = G, 2 = B) of each wire byte, per order. */
+ static const uint8_t order_map[][3] = {
+-    [E9P_WS_GRB] = {1, 0, 2},
++    [E9P_WS_GRB] = {0, 1, 2},
+     [E9P_WS_RGB] = {0, 1, 2},
+     [E9P_WS_RBG] = {0, 2, 1},
+     [E9P_WS_GBR] = {1, 2, 0},

@@ -2,7 +2,7 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -167,7 +167,7 @@
+@@ -173,7 +173,7 @@
          return -E9P_E_NOSYS;
      if (count < 1 || count > 2 || (buf[0] != '0' && buf[0] != '1') ||
          (count == 2 && buf[1] != '\n')) {

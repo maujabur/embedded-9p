@@ -1,0 +1,14 @@
+# mutant: a refusal before touching the output clears the applied layer
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -258,8 +258,7 @@
+             } else {
+                 b->apply_pending = 0; /* not retried silently */
+                 b->apply_refused++;
+-                if (rc == E9P_BOARD_APPLY_FAILED)
+-                    b->app_led = -1; /* the output may be in any state */
++                b->app_led = -1; /* the output may be in any state */
+             }
+         }
+     }

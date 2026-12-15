@@ -1,0 +1,12 @@
+# mutant: GPIO0 (BOOT strapping) is allowed
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -8,7 +8,6 @@
+     if (gpio < 0 || gpio > 48)
+         return 0;
+     switch (gpio) {
+-    case 0:                                  /* BOOT, strapping            */
+     case 3: case 45: case 46:                /* strapping                  */
+     case 19: case 20:                        /* USB D-/D+: console, flash  */
+     case 22: case 23: case 24: case 25:      /* do not exist on the ESP32-S3 */

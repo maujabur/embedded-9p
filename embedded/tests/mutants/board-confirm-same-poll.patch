@@ -1,0 +1,13 @@
+# mutant: a confirmation is read in the poll that applied the command
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -265,7 +265,7 @@
+     }
+     /* Confirmation comes from an independent path and is never read in the
+      * poll that applied a command (a stale value must not pass for it). */
+-    if (applied_now)
++    if (0)
+         b->conf_led = -1;
+     else
+         b->conf_led = (int8_t)(b->port.confirm_led

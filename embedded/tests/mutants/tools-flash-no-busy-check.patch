@@ -2,7 +2,7 @@
 # test: tools
 --- a/embedded/esp32/tools/flash.sh
 +++ b/embedded/esp32/tools/flash.sh
-@@ -123,7 +123,7 @@
+@@ -137,7 +137,7 @@
      [ "${fd#/proc/$$/}" = "$fd" ] || continue
      [ "$(readlink "$fd" 2>/dev/null || true)" = "$dev" ] && { busy=1; break; }
  done

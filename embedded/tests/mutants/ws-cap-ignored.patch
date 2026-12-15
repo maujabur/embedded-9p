@@ -1,0 +1,14 @@
+# mutant: the brightness cap is not applied
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -36,7 +36,8 @@
+ static uint8_t scale(uint8_t v, uint8_t cap)
+ {
+     /* v * cap / 255, rounded to nearest, never above cap */
+-    return (uint8_t)(((unsigned)v * cap + 127u) / 255u);
++    (void)cap;
++    return v;
+ }
+ 
+ void e9p_ws2812_frame(const e9p_ws2812_cfg *cfg, int on, uint8_t out[3])

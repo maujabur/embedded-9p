@@ -2,7 +2,7 @@
 # test: tools
 --- a/embedded/esp32/tools/flash.sh
 +++ b/embedded/esp32/tools/flash.sh
-@@ -107,7 +107,7 @@
+@@ -121,7 +121,7 @@
  # ---- the port: stable name, expected serial, character device, exclusive ----
  byid=${E9P_BY_ID_DIR:-/dev/serial/by-id}
  case "$port" in "$byid"/*) ;; *) die "the port must be a $byid/ name, not a /dev/ttyACM* number" ;; esac

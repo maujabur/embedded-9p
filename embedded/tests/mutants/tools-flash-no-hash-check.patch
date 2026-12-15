@@ -2,11 +2,11 @@
 # test: tools
 --- a/embedded/esp32/tools/flash.sh
 +++ b/embedded/esp32/tools/flash.sh
-@@ -80,7 +80,6 @@
-     case "$name" in bootloader.bin|partition-table.bin|app.bin) ;; *) die "unexpected image name" ;; esac
+@@ -91,7 +91,6 @@
+     seen[$off]=1; seen[$name]=1
      [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] || die "image $name missing or not a regular file"
      [ "$(stat -c %s "$dir/$name")" = "$size" ] || die "size of $name differs from the manifest"
 -    [ "$(sha256_of "$dir/$name")" = "$sum" ] || die "SHA-256 of $name differs from the manifest"
      args+=("$off" "$dir/$name")
  done
- echo "manifest and images verified (sdk ${kv[sdk]}, credentials ${kv[credentials]}, commit ${kv[git_commit]:0:12}, dirty ${kv[git_dirty]})"
+ # Three entries, each an allowed pair, no address and no file twice: that is
