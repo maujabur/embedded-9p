@@ -34,3 +34,15 @@ CI do SHA `e63f87d87179a4de9763e15467f79d67c8679b7d`, run [49445840949](https://
 ## Próxima ação
 
 Revisão de 005 do SHA `e63f87d87179a4de9763e15467f79d67c8679b7d` e decisão sobre o item de transporte. Depois, autorização exata de 00i para `tests/mount_smoke.sh -p wdiag`. Aguardo despacho.
+
+## Correção da CI clang (2026-12-15)
+
+005 obteve o log da run 49447070769, job 152210881724 (runner Ubuntu 26.04.1). Causa: `tests/test_tcp.c:1369`, `strstr` da glibc 2.43 é uma macro `_Generic` que preserva `const`; clang em `-std=c99 -pedantic -Werror` a rejeita (`-Wc11-extensions`). A falha era de compilação; nenhum teste chegou a rodar. A glibc local é 2.41, sem essa macro, e por isso o erro não se reproduzia aqui.
+
+Correção mínima: chamar `(strstr)(line, needle)`, que usa a função e não a macro, com comentário. Era o único uso, no diff desta missão, das funções que a glibc 2.43 transformou em macros genéricas (strchr, strrchr, strstr, strpbrk, memchr, bsearch e afins). C99, `-pedantic`, `-Werror` e os sanitizers continuam como estavam; runner e flags não mudaram.
+
+- Commit: `68fc8f12379e6a74c92b51b35c0370ccd042402a`.
+- Local: gcc SAN=1, clang-19 SAN=1 e gcc -m32 com os mesmos totais de antes, zero falhas; `shellcheck` limpo.
+- CI do SHA `68fc8f1`, run [49450551113](https://github.com/maujabur/embedded-9p/actions/runs/49450551113): status geral Success. A matriz usa `fail-fast: false`, logo os quatro jobs passaram (host gcc com sanitizers, host clang com sanitizers, host 32-bit, Cortex-M). Confirmei pela página pública porque a API sem autenticação atingiu o limite de requisições.
+
+005 aprovou a instrumentação de `e9p_tcp.c` e a branch/worktree independente. Próxima ação: revisão de 005 do SHA `68fc8f12379e6a74c92b51b35c0370ccd042402a`; depois, autorização de 00i para `tests/mount_smoke.sh -p wdiag`.
