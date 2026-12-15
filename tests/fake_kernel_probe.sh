@@ -13,7 +13,7 @@
 # Switches (environment):
 #   FK_REAL, FK_LOG, FK_CALLS   real probe, server log file, file of one line per call
 #   FK_PEER                     connection shown in the log (default 127.0.0.1:40000)
-#   FK_MODE                     good (default) | noop | zero | forged | nodiag
+#   FK_MODE                     good (default) | noop | zero | forged | nodiag | contradict | rread
 #       noop    a "successful" probe that prints RESULT ok and does NOTHING
 #               (the second counterexample of audit M002-H)
 #       zero    refusals return 0 bytes (the phenomenon of M002-F A) with the
@@ -21,6 +21,10 @@
 #       forged  prints a refusal and appends ONE unrelated T118 Rerror line
 #               (the third counterexample)
 #       nodiag  writes normally but produces no DIAG record
+#       contradict  a refused 4096-byte write is followed, on the same fid, by
+#               an Rwrite for the remaining 24 bytes (audit M002-J, J2)
+#       rread   accepted writes are answered with an Rread (R117) carrying the
+#               right count (audit M002-J, J3)
 #   FK_HOOK_AT=N FK_HOOK=CMD    run CMD (eval) at the start of the N-th wseq call
 #   FK_SEG                      iounit used to split (default 4072)
 set -u
@@ -70,7 +74,8 @@ if [ -z "$refuse" ]; then
   o=$off; left=$len
   while [ "$left" -gt 0 ]; do
     c=$left; [ "$c" -gt "$seg" ] && c=$seg
-    logl 118 "R119 (11 bytes) [tag=$(nexttag) fid=$fid off=$o count=$c rcount=$c]"
+    rty=119; [ "$mode" = rread ] && rty=117
+    logl 118 "R$rty (11 bytes) [tag=$(nexttag) fid=$fid off=$o count=$c rcount=$c]"
     o=$((o + c)); left=$((left - c))
   done
   close_log
@@ -82,6 +87,9 @@ fi
 open_log
 c=$len; [ "$c" -gt "$seg" ] && c=$seg
 logl 118 "Rerror \"$refuse\" [tag=$(nexttag) fid=$fid off=$off count=$c]"
+if [ "$mode" = contradict ] && [ "$len" -gt "$seg" ]; then
+  logl 118 "R119 (11 bytes) [tag=$(nexttag) fid=$fid off=$((off + c)) count=$((len - c)) rcount=$((len - c))]"
+fi
 close_log
 diag "DIAG v1 step=open ret=3 errno=-"
 if [ "$mode" = zero ]; then

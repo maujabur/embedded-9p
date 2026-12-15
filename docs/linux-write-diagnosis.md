@@ -62,9 +62,11 @@ untouched.
 
 ## The trial (phase wdiag): immediate vs deferred error
 
-Same privileges as phase `functional` minus the three root probes. Items 1-5, 7
-and 9 of the list in [linux-mount-m002.md](linux-mount-m002.md) section 0 (and 8
-only as the documented recovery after a failed plain umount). No netns, tc,
+Same privileges as phase `functional` minus the three root probes. From the list
+in [linux-mount-m002.md](linux-mount-m002.md) section 0 exactly items 1, 2, 3, 5,
+7 and 9 (only for `/mnt/e9p`), and item 8 only as the documented recovery after a
+failed plain umount. **Item 4 (`mkdir /mnt/e9p2`), item 6 and item 10 are excluded**
+(the audit M002-J corrected an earlier reference to "items 1-5"). No netns, tc,
 sysctl, installation or module option. **Not run; needs 00i's explicit
 authorization of exactly that list and a 005 release.**
 
@@ -112,6 +114,35 @@ changed). The same line is printed in `results.txt`.
 | H4 configuration | the documented command used 8192/8192 and four connections; `msize_check` only counted a failure | see "Fixed parameters" above; `msize_check` plus the exact 8192 -> 4096 pair and the server banner (`conns=1 waiting=1`) gate the body | `tests/test_wdiag.sh` (H4 tables), `tests/test_script_e2e.sh` |
 | H5 portability | `wseq` with 4294967296 on a 32-bit `off_t` wrote at offset 0 and logged 4294967296; legacy `pwrite` ignored an isolated `close` error | offsets and lengths are validated (`ERANGE`, sign, `off_t` representability, offset + length) before the file is opened; the `off` in DIAG is the `off_t` value used; `pwrite` now reports an isolated close error like `open` and `wseq` | `tests/test_wdiag.sh` (H5; runs the 32-bit build when `cc -m32` works) |
 
+## Corrections of M002-K (audit M002-J)
+
+| Finding | False pass reproduced before | Now |
+|---|---|---|
+| J1 records | the evidence directory moved away at the first probe (or replaced, or a record deleted): ten probes, **zero records, exit 0, "11 passed"** | in phase wdiag a missing, symlinked or replaced directory (identity `dev:inode` taken when created) makes the case INCONCLUSIVE and ends the body; each record is composed, written to a temporary file, read back by hash, renamed, and its end marker checked; every step's status is propagated; before any positive result `diag_verify_all 10` demands exactly ten complete records (001..010: four controls, six refusals), each with consistent evidence, and nothing else in the directory |
+| J2 contradictory replies | a refused first segment followed by an Rwrite for the other 24 bytes of the same write: **PASS** | the first segment must be refused with the exact text and every later segment of the call must be refused with the same text; a success after a refusal or a different error is FAIL. Several opens in the window, a fragment on another fid, a fid clunked and reopened between fragments, or a refused first segment unlike min(len, iounit) are AMBIGUOUS: the case is INCONCLUSIVE and stops the body, never a pass |
+| J3 reply types | an Rread (R117) to a Twrite passed all four controls | every exchange in the window, also the intermediate ones (walk, open, stat, clunk), must be a T/R pair of the 9P2000 table or an Rerror; Ropen, Rwrite and Rclunk sizes are checked; an Rwrite needs `rcount` |
+
+Also: the trust gate is consulted between independent operations of a
+preparation or a read (before and after the session check, the precondition
+check, between the stat and the hash of a snapshot, between a preparation's write
+and its read-back, after the probe and before each later read), not only between
+cases. Failures of the session, of the state sampling or of the connection are
+structural and end the body (`ORACLE_STRICT`); a divergence of the client or of the
+server's answer is a diagnostic result and the run goes on. The DIAG record also
+refuses impossible returns (`fstat`, `fsync` and `close` return 0 or -1 only);
+`run_probe` uses a private directory per call and an existing DIAG entry is
+removed (an entry that cannot be removed is an error); the probe refuses a DIAG
+file that already has content. Fill letters are chosen so that each control really
+changes the reference and differs from the other controls.
+
+Expectations about the real v9fs that the instrument assumes and that may need
+adjusting after the first run: one open fid for the whole call; the first
+segment of a refused write carries min(length, iounit) bytes; a refused write may
+stop after one segment, or continue with segments refused alike; fragments are
+contiguous and within 4072 bytes; the clunk comes after the last fragment; Ropen
+is 24 bytes, Rwrite 11, Rclunk 7. Anything else is reported as FAIL or
+INCONCLUSIVE, never as a pass.
+
 Limits that remain. The path checks (identity, descendants) have an unavoidable
 gap between the query and the use, so the bench must be exclusive; the oracle
 makes the gap as short as it can. The `fsync` pairs are not repeated in reverse
@@ -121,48 +152,100 @@ they say nothing about the kernel.
 
 ## Interactive procedure for 00i
 
-**Blocked until 005 releases an exact SHA and 00i authorizes that SHA and these
-operations.** Same preconditions and privileged-command allow-list as in the audit
-M002-H ("Roteiro interativo de 00i"), with these changes after M002-I: the three
-parameters are enforced, so the command below is the only one that starts; a run
-stops by itself (ABORT or INCONCLUSIVE) at the first loss of trust, structural
-failure or incomplete record, so the operator's Ctrl-C is a fallback, not the
-safeguard.
+**Blocked until 005 releases an exact SHA, the CI of that SHA is green and 00i
+authorizes that SHA and exactly these operations.** Revise it again if the
+interface changes. Basis: the audits
+[M002-H](https://github.com/maujabur/embedded-9p/blob/6ea8b27289b0e3a9783c82ed030049d75185205e/coordination/audits/20261215-1612_codex_m002h-wdiag.md)
+and
+[M002-J](https://github.com/maujabur/embedded-9p/blob/b4ff0c3f4906c402da6b5fbc963e57eefffe649f/coordination/audits/20261215-1708_codex_m002j-wdiag.md).
 
-Preconditions (stop on any failure): local trusted interactive terminal, ordinary
-user, clean source tree at the released SHA, no other 9p client, automounter or
-writer, `/mnt/e9p` absent or empty and not a mount point, port 5640 free, a second
-terminal available, enough disk space.
+Preconditions (stop on any failure): exclusive bench (no other 9p client,
+automounter or writer: the gap between a path check and its use cannot be closed,
+only made small), local trusted interactive terminal, ordinary user, a second
+terminal available, kernel of M002-F A (`6.12.101+deb13-amd64`), clean source tree
+at the released SHA, tools present, enough disk space, an executable volume for
+`/tmp`, a work path without spaces. `/mnt/e9p` absent, or an empty directory
+that is not a symlink, not a mount point and has no mount below it (record its
+`dev:inode` if it exists); port 5640 free, before and after the host tests.
 
 ```bash
 set -eo pipefail
-test "$(id -u)" != 0; test -t 0
-read -r -p 'SHA released by 005 and 00i: ' sha
-[[ $sha =~ ^[0-9a-f]{40}$ ]]; test "$(git rev-parse HEAD)" = "$sha"
+test "$(id -u)" != 0 && test -t 0 || exit 1
+test "$(uname -r)" = 6.12.101+deb13-amd64
+read -r -p 'SHA authorized by 005 and 00i: ' sha
+[[ $sha =~ ^[0-9a-f]{40}$ ]]
+test "$(git rev-parse HEAD)" = "$sha"
 test -z "$(git status --porcelain)"
-D=$(mktemp -d /tmp/wdiag.XXXXXXXX); echo "$D"
-env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin LANG=C.UTF-8 \
-  make BUILD="$D/check" SAN=1 test 2>&1 | tee "$D/check.log"     # includes tests/test_wdiag.sh
-set +e
-env -i HOME="$HOME" USER="$(id -un)" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin LANG=C.UTF-8 \
-  OUT="$D/run" PORT=5640 MNT=/mnt/e9p MSIZE=8192 EXPECT_NEGOTIATED=4096 \
-  SERVER_ARGS='--msize 4096 --conns 1 --waiting 1' \
-  tests/mount_smoke.sh -p wdiag 2>&1 | tee "$D/console.log"
-printf 'script=%s tee=%s\n' "${PIPESTATUS[@]}" | tee "$D/exit"
+umask 022
+D=$(mktemp -d /tmp/wdiag.XXXXXXXX)
+echo "$D"
+base=(env -i HOME="$HOME" USER="$(id -un)" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin LANG=C.UTF-8 TMPDIR="$D")
+"${base[@]}" make BUILD="$D/check" SAN=1 test 2>&1 | tee "$D/check.log"   # includes tests/test_wdiag.sh
 ```
 
-Afterwards (no manual cleanup, no repetition): no process of the run, no listener
-on 5640, `/mnt/e9p` free and restored, `grep -E 'ABORT|INCONCLUSIVE|WARN|RESIDUE|FAIL|gate passed' "$D/console.log"`,
-ten records in `$D/run/diag`, then hash everything. Reading the results:
+Inspect the suite output (no unexpected SKIP, no failure), repeat the mount-point
+and port checks, and only then start it ONCE:
 
-* `ABORT: phase wdiag: ...` before the body: the configuration is not the
-  historical one; nothing was written. Report it, do not retry with other values.
-* `INCONCLUSIVE` or `ABORT: trust in the mount was lost`: stop; the evidence up to
-  that point is preserved; escalate to 005.
-* Every case needs `client`, `protocol`, `state` and `evidence`. A `client=FAIL`
-  with `protocol=PASS` and `evidence=OK` is a valid diagnostic outcome (the server
-  refused and the process did not see an error): it is the finding, not a defect
-  of the run. Cross each record with `$D/run/server.log` (complete).
+```bash
+set +e
+"${base[@]}" OUT="$D/run" PORT=5640 MNT=/mnt/e9p MSIZE=8192 EXPECT_NEGOTIATED=4096 \
+  SERVER_ARGS='--msize 4096 --conns 1 --waiting 1' \
+  tests/mount_smoke.sh -p wdiag 2>&1 | tee "$D/console.log"
+codes=("${PIPESTATUS[@]}")
+printf 'script=%s tee=%s\n' "${codes[@]}" | tee "$D/exit"
+```
+
+The only privileged commands the script may issue, inside itself, never by hand:
+
+```text
+sudo modprobe 9pnet_fd
+sudo modprobe 9p
+sudo mkdir /mnt/e9p                      (only if absent)
+sudo timeout -k 2 30 mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=8192
+timeout -k 2 20 sudo umount /mnt/e9p
+timeout -k 2 20 sudo umount -f -l /mnt/e9p   (only after a plain attempt that did not remove it, same identity, no descendants)
+sudo rmdir /mnt/e9p                      (only if this run created it, identity preserved)
+```
+
+No root probes, second mount point, module unload or other phases. The run stops by
+itself (ABORT or INCONCLUSIVE) at the first loss of trust, configuration
+divergence, invalid control, lost session, changed state, incomplete or ambiguous
+record, or missing evidence directory; the operator's Ctrl-C (once) is a fallback,
+not the safeguard. After any of those, or on a hang or an unexpected operation:
+let the cleanup finish, do not repeat, unmount by hand or change options, and
+escalate to 005. Warn 005 about any recovery, residue or inconclusive query.
+
+Afterwards (no manual cleanup): no process of the run, no listener on 5640,
+`/mnt/e9p` and its `dev:inode` restored, no descendants,
+`grep -E 'ABORT|INCONCLUSIVE|WARN|RESIDUE|FAIL|gate passed' "$D/console.log"`,
+then hash everything. Keep the console, exit codes, build, results, the complete
+server log, hashes and the ten records (four controls and six refusals; a
+positive run has all ten and says "ten complete records verified"). Keep partial
+records if it aborted.
+
+How to read it:
+
+* `ABORT: phase wdiag: ...` before the body: not the historical configuration;
+  nothing was written. Report it; do not retry with other values.
+* `INCONCLUSIVE` or `ABORT: trust in the mount was lost`: stop; the evidence so far
+  is preserved; escalate.
+* Every case carries four verdicts, `client`, `protocol`, `state`, `evidence`.
+  LED cases expect `write`/EIO with a T118 `Rerror "Invalid argument"`; scratch
+  cases expect `pwrite`/ENOSPC with T118 `Rerror "No space left on device"`. A
+  zero or short return always fails `client`.
+* `client=FAIL` is not one thing: the process may have seen no error at all, a
+  different errno, a different stage, or an error only on a later call (fstat,
+  fsync, close; each is recorded separately and no causality is inferred from the
+  order). A return of every byte, on its own, does not prove that the server
+  accepted the data. A divergence of the client alone, with a sound session, state,
+  protocol and evidence, is a **valid diagnostic result** and keeps the historical
+  failure of M002-F A; it is not a defect of the run.
+* A `protocol=PASS` means the server built that reply, not that the process got it.
+* Only the absence of any error across the complete sequence allows saying that no
+  errno was observed up to `close`.
+* Only a real v9fs can show how the kernel segments a write, when it clunks and
+  how it propagates the error; the instrument's expectations about it are listed in
+  "Corrections of M002-K" and may need adjusting after the first run.
 * No conclusion about the kernel follows from this run alone.
 
 ## Not part of this trial

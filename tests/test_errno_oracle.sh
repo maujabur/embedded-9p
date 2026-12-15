@@ -234,9 +234,9 @@ verdict bad "short write on a session that then died: client and state both fail
 rm -f "$T/probe-ran"
 # SAFE: when ownership is in doubt the mount is not touched again. Since M002-I
 # SAFE is consulted before the precondition checks and right before the probe, so
-# these cases lose trust only AFTER the probe (two successful consultations).
+# these cases lose trust only AFTER the probe (four successful consultations).
 n=0; counting_alive() { n=$((n + 1)); return 0; }
-sn=0; late_unsafe() { sn=$((sn + 1)); if [ "$sn" -le 2 ]; then return 0; fi; SAFE_WHY="mount no longer ours"; return 1; }
+sn=0; late_unsafe() { sn=$((sn + 1)); if [ "$sn" -le 4 ]; then return 0; fi; SAFE_WHY="mount no longer ours"; return 1; }
 stub "$(RERR_IDS "$SHORT0")"
 sn=0; SAFE=late_unsafe ALIVE=counting_alive run expect_errno "z6" write EIO "118:Invalid argument" x
 verdict bad "unsafe: state checks skipped and reported" "client=FAIL protocol=PASS state=SKIPPED.*mount no longer ours"

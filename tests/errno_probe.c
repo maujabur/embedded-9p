@@ -122,14 +122,19 @@ static void diag(const char *step, long long ret, int e, long long off,
         diag_bad = 1;
 }
 
-/* With E9P_PROBE_DIAG set, the file must be appendable BEFORE the target is
- * touched: an experiment that cannot be recorded is not started. */
+/* With E9P_PROBE_DIAG set, the file must be appendable, and empty or absent,
+ * BEFORE the target is touched: an experiment that cannot be recorded cleanly
+ * is not started. */
 static int diag_preflight(void)
 {
     const char *path = getenv("E9P_PROBE_DIAG");
     FILE *f;
+    struct stat st;
     if (!path || !*path)
         return 0;
+    /* a record that already has content is not ours to extend (M002-J) */
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+        return -1;
     if (!(f = fopen(path, "a")))
         return -1;
     return fclose(f) == 0 ? 0 : -1;
@@ -210,7 +215,7 @@ static int run(int argc, char **argv)
         return usage();
     if ((!strcmp(op, "open") || !strcmp(op, "pwrite") || !strcmp(op, "wseq")) &&
         diag_preflight() < 0) {
-        fputs("errno_probe: E9P_PROBE_DIAG cannot be appended to; nothing attempted\n", stderr);
+        fputs("errno_probe: E9P_PROBE_DIAG cannot be appended to or already has content; nothing attempted\n", stderr);
         return 2;
     }
     if (!strcmp(op, "open") && argc >= 4) {

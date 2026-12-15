@@ -126,7 +126,9 @@ ALIVE=alive
 # registered mount, nothing mounted below it, mountinfo readable. Otherwise the
 # state checks are SKIPPED and reported; nothing new is done to a mount in doubt.
 DIAG_DIR=$OUT/diag; mkdir -p "$DIAG_DIR"
-[ -d "$DIAG_DIR" ] && [ -w "$DIAG_DIR" ] || { echo "ABORT: cannot create the diagnostic directory $DIAG_DIR"; exit 1; }
+[ -d "$DIAG_DIR" ] && [ -w "$DIAG_DIR" ] && [ ! -L "$DIAG_DIR" ] || { echo "ABORT: cannot create the diagnostic directory $DIAG_DIR"; exit 1; }
+# identity of the evidence directory (checked for every record and at the end)
+DIAG_ID=$(stat -c %d:%i -- "$DIAG_DIR") || { echo "ABORT: cannot identify the diagnostic directory $DIAG_DIR"; exit 1; }
 post_safe() {
   local rc
   SAFE_WHY=""
@@ -596,6 +598,15 @@ if [ "$STUB_MODE" = 1 ]; then
 fi
 wdiag_wire_gate "$OUT/server.log" || { say "ABORT: phase wdiag: $WD_WHY. No diagnostic write was made."; exit 1; }
 say "INFO  gate passed: $M_DESC; connection $SESSION_PEER; iounit $WIRE_IOUNIT (4072 + 24 = 4096)"
+# In this phase the records are part of the result: the directory must stay the one
+# that was created, every record must be written, completed and read back, and the
+# ten expected records must be there at the end (diag_verify_all).
+# shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
+DIAG_REQUIRED=1
+# A failure of the session, of the state sampling or of the connection ends the body;
+# a divergence of the client or of the server's answer is a diagnostic result.
+# shellcheck disable=SC2034
+ORACLE_STRICT=1
 # Every case is independent (its own open file), starts from a VERIFIED state, runs
 # to completion and keeps its record in $DIAG_DIR whether it passes or not. The
 # expectations are those of the functional phase and are NOT relaxed: a write that
@@ -617,20 +628,24 @@ wd_need() { # DESC CMD...
 wd_ctl() { expect_write_ok "$@" || wd_stop "control failed: $1; the refusal results would mean nothing (see $DIAG_DIR)"; }
 wd_prep_ref_scratch() { wd_prep_scratch "$MNT" "$OUT/rand16k" 16384 "$REF_SHA"; }
 STATE_PATHS=""
+# fills that really change the reference and differ from each other
+FILL1=$(pick_fill "$OUT/rand16k" 0 1 "") || wd_stop "no fill letter changes the reference"
+FILL2=$(pick_fill "$OUT/rand16k" 0 4072 "$FILL1") || wd_stop "no fill letter changes the reference"
+FILL3=$(pick_fill "$OUT/rand16k" 0 4072 "$FILL1$FILL2") || wd_stop "no fill letter changes the reference"
 say "-- controls: writes that must succeed (sizes 1 and iounit = msize 4096 - 24)"
 wd_need "led = 0" wd_prep_led0 "$MNT"
 CTL_PRE=(chk_content "$MNT/gpio/led" 0); CTL_POST=(chk_content "$MNT/gpio/led" 1)
 STATE_PATHS="$MNT/gpio/led" wd_ctl "led '1' via write(), no error expected" wseq "$MNT/gpio/led" wronly,trunc - $'1\n'
 wd_need "led = 0" wd_prep_led0 "$MNT"
 wd_need "scratch = reference" wd_prep_ref_scratch
-CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 1 A)")
-STATE_PATHS="$MNT/scratch" wd_ctl "scratch 1 byte at offset 0" wseq "$MNT/scratch" wronly 0 @1:A
+CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 1 "$FILL1")")
+STATE_PATHS="$MNT/scratch" wd_ctl "scratch 1 byte at offset 0" wseq "$MNT/scratch" wronly 0 "@1:$FILL1"
 wd_need "scratch = reference" wd_prep_ref_scratch
-CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 4072 B)")
-STATE_PATHS="$MNT/scratch" wd_ctl "scratch 4072 bytes at offset 0" wseq "$MNT/scratch" wronly 0 @4072:B
+CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 4072 "$FILL2")")
+STATE_PATHS="$MNT/scratch" wd_ctl "scratch 4072 bytes at offset 0" wseq "$MNT/scratch" wronly 0 "@4072:$FILL2"
 wd_need "scratch = reference" wd_prep_ref_scratch
-CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 4072 C)")
-STATE_PATHS="$MNT/scratch" wd_ctl "scratch 4072 bytes at offset 0 + fsync" wseq "$MNT/scratch" wronly 0 @4072:C fsync
+CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 4072 "$FILL3")")
+STATE_PATHS="$MNT/scratch" wd_ctl "scratch 4072 bytes at offset 0 + fsync" wseq "$MNT/scratch" wronly 0 "@4072:$FILL3" fsync
 say "-- refusals by the server: does the error reach the client, and when?"
 # Each refusal starts from the verified starting state (not from what the previous one left).
 wd_refuse_led() { # DESC SPEC-ARGS...
@@ -649,6 +664,9 @@ wd_refuse_led     "wdiag led 'x' write()" wseq "$MNT/gpio/led" wronly,trunc - x
 wd_refuse_scratch "wdiag scratch 1 byte past capacity" wseq "$MNT/scratch" wronly 16384 @1
 wd_refuse_scratch "wdiag scratch 4096 past capacity" wseq "$MNT/scratch" wronly 16384 @4096
 wd_refuse_scratch "wdiag scratch 4096 past capacity + fsync" wseq "$MNT/scratch" wronly 16384 @4096 fsync
+# No positive result without the ten complete records: four controls, six refusals.
+diag_verify_all 10 || wd_stop "INCONCLUSIVE: the evidence is not complete at the end: $REC_WHY"
+say "INFO  ten complete records verified (four controls, six refusals)"
 say "INFO  records: $DIAG_DIR (one file per case; the server log lines carry tag, fid, offset and count, never payload; the complete server log is $OUT/server.log)"
 fi
 

@@ -61,16 +61,29 @@ wdiag_wire_gate() {
 }
 
 # ---- bounded, verified operations (H3: preparation is part of the evidence) ----
-# CTL_WHY carries the reason out of a failed check.
+# CTL_WHY carries the reason out of a failed check; CTL_STRUCT=1 says the check
+# could not READ (infrastructure), as opposed to having read something different.
+# The trust gate (oracle_trust, i.e. SAFE) is consulted between independent
+# operations of a preparation or of a read, not only between cases: the gap
+# between the query and the use cannot be closed, only made small, and it needs
+# an exclusive bench.
+wd_trust() {
+  oracle_trust && return 0
+  CTL_WHY="trust in the mount was lost ($TRUST_WHY)"; CTL_STRUCT=1
+  return 1
+}
 chk_content() { # PATH EXPECTED (compared after $(...) strips trailing newlines)
   local got
-  got=$(timeout -k 2 15 cat -- "$1" 2>/dev/null) || { CTL_WHY="cannot read $1"; return 1; }
+  wd_trust || return 1
+  got=$(timeout -k 2 15 cat -- "$1" 2>/dev/null) || { CTL_WHY="cannot read $1"; CTL_STRUCT=1; return 1; }
   [ "$got" = "$2" ] || { CTL_WHY="$1 holds '$got', expected '$2'"; return 1; }
 }
 chk_file() { # PATH SIZE SHA256
   local sz sum
-  sz=$(timeout -k 2 15 stat -c %s -- "$1" 2>/dev/null) || { CTL_WHY="cannot stat $1"; return 1; }
-  sum=$(timeout -k 2 30 sha256sum -- "$1" 2>/dev/null) || { CTL_WHY="cannot hash $1"; return 1; }
+  wd_trust || return 1
+  sz=$(timeout -k 2 15 stat -c %s -- "$1" 2>/dev/null) || { CTL_WHY="cannot stat $1"; CTL_STRUCT=1; return 1; }
+  wd_trust || return 1
+  sum=$(timeout -k 2 30 sha256sum -- "$1" 2>/dev/null) || { CTL_WHY="cannot hash $1"; CTL_STRUCT=1; return 1; }
   sum=${sum%% *}
   if [ "$sz" != "$2" ] || [ "$sum" != "$3" ]; then
     CTL_WHY="$1 has size=$sz sha=${sum:0:12}, expected size=$2 sha=${3:0:12}"; return 1
@@ -85,17 +98,32 @@ overlay_sha() { # REF OFF LEN CHAR
     tail -c "+$((off + len + 1))" "$ref"; } | sha256sum | cut -d' ' -f1
   [ "${PIPESTATUS[0]}" = 0 ] && [ "$sz" -ge $((off + len)) ]
 }
-# wd_put FILE SRC : write SRC into FILE through the mount, each step bounded and checked
+# pick_fill REF OFF LEN EXCLUDE : a letter that (a) is not in EXCLUDE (the fills of the
+# other controls) and (b) really changes the reference there, so that a write that
+# changed nothing cannot look like one that did. Prints the letter; fails if none.
+pick_fill() {
+  local ref=$1 off=$2 len=$3 excl=$4 c refsha sha
+  refsha=$(sha256sum -- "$ref" | cut -d' ' -f1) || return 1
+  for c in A B C D E F G H I J K L M N O P Q R S T U V W X Y Z; do
+    case $excl in *"$c"*) continue;; esac
+    sha=$(overlay_sha "$ref" "$off" "$len" "$c") || return 1
+    [ "$sha" != "$refsha" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+# wd_put FILE SRC : write SRC into FILE through the mount, bounded
 wd_put() {
   timeout -k 2 30 bash -c 'cat -- "$1" > "$2"' _ "$2" "$1" 2>/dev/null
 }
-# Establish and VERIFY the LED at 0 and the scratch at the reference content.
-# rc 0 only if the post-condition was read back.
+# Establish and VERIFY the LED at 0 and the scratch at the reference content. Each
+# step is preceded by the trust gate; rc 0 only if the post-condition was read back.
 wd_prep_led0() { # MNT
-  timeout -k 2 30 bash -c 'echo 0 > "$1"' _ "$1/gpio/led" 2>/dev/null || { CTL_WHY="cannot set the LED to 0"; return 1; }
+  wd_trust || return 1
+  timeout -k 2 30 bash -c 'echo 0 > "$1"' _ "$1/gpio/led" 2>/dev/null || { CTL_WHY="cannot set the LED to 0"; CTL_STRUCT=1; return 1; }
   chk_content "$1/gpio/led" 0
 }
 wd_prep_scratch() { # MNT REF SIZE SHA
-  wd_put "$1/scratch" "$2" || { CTL_WHY="cannot write the reference content into scratch"; return 1; }
+  wd_trust || return 1
+  wd_put "$1/scratch" "$2" || { CTL_WHY="cannot write the reference content into scratch"; CTL_STRUCT=1; return 1; }
   chk_file "$1/scratch" "$3" "$4"
 }

@@ -105,6 +105,7 @@ bounded() { timeout -k 2 "${BOUND:-15}" "$@"; }
 snapshot() {
   local sz sum
   sz=$(bounded stat -c 'size=%s mode=%a' -- "$1" 2>/dev/null) || return 1
+  oracle_trust || { ORACLE_WHY="trust in the mount was lost between two reads ($TRUST_WHY)"; return 1; }
   sum=$(bounded sha256sum -- "$1" 2>/dev/null) || return 1
   printf '%s sha=%s' "$sz" "${sum%% *}"
 }
@@ -114,7 +115,7 @@ snapshot() {
 # TERM/KILL of its group) would keep a pipe open and make the caller wait for
 # it; with a file the wait ends when the probe itself is gone. (Found on CI.)
 run_probe() {
-  local secs=$1 f
+  local secs=$1 f d
   shift
   RUN_OUT=""; RUN_DIAG=""
   if [ -n "${PROBE_PREFIX:-}" ]; then
@@ -125,20 +126,30 @@ run_probe() {
       RUN_RC=126; RUN_OUT="refused by the probe guard: ${GUARD_WHY:-no reason given}"; return
     fi
   fi
-  f=$(mktemp "${TMPDIR:-/tmp}/probe.XXXXXX") || { RUN_RC=125; return; }
-  rm -f "$f.diag"   # never inherit a record from an earlier call
+  # A private directory per call: the output and the DIAG file are created inside
+  # it by this call alone (mktemp only reserves a name for ONE file, not for a
+  # sibling). Anything already there is removed, and a removal that fails is an
+  # error, not a silent inheritance of an earlier record (audit M002-J).
+  d=$(mktemp -d "${TMPDIR:-/tmp}/probe.XXXXXX") || { RUN_RC=125; RUN_OUT="cannot create a private directory for the probe"; return; }
+  f=$d/out
+  if [ -e "$d/diag" ] || [ -L "$d/diag" ]; then
+    rm -rf -- "$d/diag" 2>/dev/null
+    if [ -e "$d/diag" ] || [ -L "$d/diag" ]; then
+      RUN_RC=125; RUN_OUT="a DIAG file already existed and could not be removed"; rm -rf -- "$d" 2>/dev/null; return
+    fi
+  fi
   # The per-call diagnostic file is for ordinary probes only: a privileged probe
   # is one of three fixed read-only operations and its environment is not extended.
   # shellcheck disable=SC2086  # PROBE_PREFIX is a command (e.g. "sudo"), possibly empty
   if [ -n "${PROBE_PREFIX:-}" ]; then
     timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
   else
-    E9P_PROBE_DIAG="$f.diag" timeout -k 2 "$secs" "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+    E9P_PROBE_DIAG="$d/diag" timeout -k 2 "$secs" "$PROBE" "$@" > "$f" 2>&1 < /dev/null
   fi
   RUN_RC=$?
   RUN_OUT=$(cat "$f")
-  [ -r "$f.diag" ] && RUN_DIAG=$(cat "$f.diag")
-  rm -f "$f" "$f.diag"
+  [ -r "$d/diag" ] && RUN_DIAG=$(cat "$d/diag")
+  rm -rf -- "$d"
 }
 RUN_RC=0; RUN_OUT=""; RUN_DIAG=""
 
@@ -146,7 +157,11 @@ RUN_RC=0; RUN_OUT=""; RUN_DIAG=""
 take_state() { # prefix
   local i=0 p v
   for p in ${STATE_PATHS:-}; do
-    v=$(snapshot "$p") || { ORACLE_WHY="cannot read state of $p"; return 1; }
+    v=$(snapshot "$p") || {
+      # snapshot runs in a subshell: ask again, in this shell, whether trust is why it failed
+      if oracle_trust; then ORACLE_WHY="cannot read state of $p"
+      else ORACLE_WHY="trust in the mount was lost while reading the state of $p ($TRUST_WHY)"; fi
+      return 1; }
     eval "$1_$i=\$v"
     i=$((i + 1))
   done
@@ -310,6 +325,7 @@ evidence_wseq() {
       EVID_WHY="DIAG step ${S[$i]}: ret=${R[$i]} disagrees with errno=${E[$i]}"; return 1
     fi
   done
+  if [ "${R[0]}" -lt -1 ]; then EVID_WHY="DIAG open returned ${R[0]}"; return 1; fi
   [ "${S[0]}" = open ] || { EVID_WHY="the DIAG record does not start with open (${S[0]})"; return 1; }
   if [ "${R[0]}" -lt 0 ]; then
     [ "$n" = 1 ] || { EVID_WHY="DIAG continues after a failed open ($n lines)"; return 1; }
@@ -338,6 +354,10 @@ evidence_wseq() {
     done
     if [ "${R[1]}" -gt "$want" ]; then EVID_WHY="the write returned ${R[1]}, more than the $want requested"; return 1; fi
     if [ "${R[1]}" -lt -1 ]; then EVID_WHY="the write returned ${R[1]}"; return 1; fi
+    # fstat, fsync and close can only return 0 or -1; open at least -1
+    for ((i = 0; i < n; i++)); do
+      case ${S[$i]} in fstat|fsync|close) case ${R[$i]} in 0|-1) ;; *) EVID_WHY="DIAG step ${S[$i]} returned ${R[$i]}, which that call cannot return"; return 1;; esac;; esac
+    done
     EVID_WRITE_RET=${R[1]}
     # what the RESULT line must say: the first thing that went wrong, in call order
     exp_rc=0; exp_out="RESULT v1 status=ok"
@@ -358,15 +378,29 @@ evidence_wseq() {
 # ---- H3: wire correlation inside the probe's window ----------------------------
 # wire_check N0 N1 EXPECT OFFSET LEN
 #   EXPECT  "accept" (every segment answered Rwrite with rcount == count, total
-#           == LEN) or "T:text" (the FIRST segment answered Rerror "text").
+#           == LEN) or "T:text" (the FIRST segment answered Rerror "text"; any
+#           further segment must be refused with the same text).
 # Needs WIRE_IOUNIT (largest legal Twrite count: negotiated msize - 24); fails
-# closed without it. WIRE_WHY (reason) and WIRE_NOTE (segment list) are set.
+# closed without it. Return: 0 consistent; 1 a definite contradiction (WIRE_WHY);
+# 2 AMBIGUOUS: the lines cannot be attributed to this call with certainty (several
+# opens, a fid that changed or was clunked between fragments, an unusual first
+# segment). Ambiguity is never success: the caller makes the case inconclusive.
+# The segmentation itself is not imposed: any contiguous split within the iounit
+# is accepted; tags are not assumed unique. WIRE_NOTE lists the segments.
 WIRE_WHY=""; WIRE_NOTE=""
+# Reply type must be T+1 or Rerror (107): 9P2000 message pairs.
+wire_pair_ok() { # T R
+  case $1 in
+    100|102|104|108|110|112|114|116|118|120|122|124|126) [ "$2" = 107 ] || [ "$2" = $(($1 + 1)) ];;
+    *) return 1;;
+  esac
+}
 wire_check() {
-  local n0=$1 n1=$2 expect=$3 off0=$4 len=$5 line peer="" openfid="" opened=0 k m=0 sum=0 iu=${WIRE_IOUNIT:-0}
-  local -a so=() sc=() sk=() st=() sg=()
+  local n0=$1 n1=$2 expect=$3 off0=$4 len=$5 line peer="" k m=0 sum=0 iu=${WIRE_IOUNIT:-0} amb="" nopen=0
+  local -a so=() sc=() sk=() st=() sg=() sf=() opens=()
+  local -A isopen=()
   local re='^\[[0-9.]+\] +([^ ]+) T([0-9]+) -> (Rerror "(.*)"|R([0-9]+) \(([0-9]+) bytes\))( \[tag=([0-9]+)( fid=([0-9]+))?( off=([0-9]+) count=([0-9]+))?( rcount=([0-9]+))?\])?$'
-  local ty tag fid off cnt rc_ kind txt
+  local ty tag fid off cnt rc_ kind txt rt rb
   WIRE_WHY=""; WIRE_NOTE=""
   if ! [[ $iu =~ ^[0-9]+$ ]] || [ "$iu" -lt 1 ]; then WIRE_WHY="WIRE_IOUNIT is not set: cannot judge segment sizes"; return 1; fi
   if [ -z "${LOG:-}" ] || [ ! -r "$LOG" ]; then WIRE_WHY="server log required but not readable (LOG='${LOG:-}')"; return 1; fi
@@ -377,34 +411,42 @@ wire_check() {
     if [ -n "${SESSION_PEER:-}" ] && [ "${BASH_REMATCH[1]}" != "$SESSION_PEER" ]; then
       WIRE_WHY="connection ${BASH_REMATCH[1]} is not the connection of the mount ($SESSION_PEER)"; return 1; fi
     if [ "${BASH_REMATCH[1]}" != "$peer" ]; then WIRE_WHY="more than one connection in the window ($peer, ${BASH_REMATCH[1]})"; return 1; fi
-    ty=${BASH_REMATCH[2]}; txt=${BASH_REMATCH[4]}
+    ty=${BASH_REMATCH[2]}; txt=${BASH_REMATCH[4]}; rt=${BASH_REMATCH[5]}; rb=${BASH_REMATCH[6]}
     tag=${BASH_REMATCH[8]}; fid=${BASH_REMATCH[10]}; off=${BASH_REMATCH[12]}; cnt=${BASH_REMATCH[13]}; rc_=${BASH_REMATCH[15]}
-    if [[ ${BASH_REMATCH[3]} == Rerror* ]]; then kind=err; else kind=ok; fi
+    if [[ ${BASH_REMATCH[3]} == Rerror* ]]; then kind=err; rt=107; else kind=ok; fi
+    # every exchange, also the intermediate ones, must be a coherent T/R pair
+    if ! wire_pair_ok "$ty" "$rt"; then WIRE_WHY="T$ty was answered with R$rt, which is not its reply: $line"; return 1; fi
+    if [ "$kind" = ok ]; then
+      case $ty in
+        112) [ "$rb" = 24 ] || { WIRE_WHY="an Ropen of $rb bytes (expected 24): $line"; return 1; };;
+        118) [ "$rb" = 11 ] || { WIRE_WHY="an Rwrite of $rb bytes (expected 11): $line"; return 1; };;
+        120) [ "$rb" = 7 ] || { WIRE_WHY="an Rclunk of $rb bytes (expected 7): $line"; return 1; };;
+      esac
+    fi
     case $ty in
       112) if [ "$kind" = err ]; then WIRE_WHY="the open of this probe was refused: $txt"; return 1; fi
            [ -n "$fid" ] || { WIRE_WHY="Topen without a fid in the log"; return 1; }
-           openfid=$fid; opened=1;;
-      120) [ "$fid" = "$openfid" ] && openfid="";;
+           opens+=("$fid"); nopen=$((nopen + 1)); isopen[$fid]=1;;
+      120) [ -n "$fid" ] && [ "$kind" = ok ] && unset "isopen[$fid]";;
       118) [ -n "$tag" ] && [ -n "$fid" ] && [ -n "$off" ] && [ -n "$cnt" ] || { WIRE_WHY="a Twrite line lacks tag, fid, offset or count: $line"; return 1; }
            if [ "$tag" = 65535 ]; then WIRE_WHY="a Twrite carries NOTAG"; return 1; fi
-           if [ -z "$openfid" ] || [ "$fid" != "$openfid" ]; then
-             WIRE_WHY="Twrite on fid $fid, which this probe did not open (open fid: ${openfid:-none}); a fid number alone is not proof"; return 1; fi
-           so+=("$off"); sc+=("$cnt"); sk+=("$kind"); st+=("$txt"); sg+=("$rc_");;
+           if [ -z "${isopen[$fid]:-}" ]; then
+             WIRE_WHY="Twrite on fid $fid, which this probe did not open or had already clunked (opened: ${opens[*]:-none}); a fid number alone is not proof"; return 1; fi
+           so+=("$off"); sc+=("$cnt"); sk+=("$kind"); st+=("$txt"); sg+=("$rc_"); sf+=("$fid");;
     esac
   done < <(sed -n "$((n0 + 1)),${n1}p" "$LOG")
-  [ "$opened" = 1 ] || { WIRE_WHY="no open of the probe's file inside the window"; return 1; }
+  [ "$nopen" -ge 1 ] || { WIRE_WHY="Twrite on a fid that this probe did not open: no open inside the window"; return 1; }
   m=${#so[@]}
   [ "$m" -ge 1 ] || { WIRE_WHY="no Twrite inside the probe's window"; return 1; }
   [ "$((10#${so[0]}))" = "$((10#$off0))" ] || { WIRE_WHY="first Twrite at offset ${so[0]}, the probe asked for $off0"; return 1; }
   for ((k = 0; k < m; k++)); do
-    WIRE_NOTE="${WIRE_NOTE}${WIRE_NOTE:+; }seg$((k + 1)): off=${so[$k]} count=${sc[$k]} ${sk[$k]}${st[$k]:+ \"${st[$k]}\"}${sg[$k]:+ rcount=${sg[$k]}}"
+    WIRE_NOTE="${WIRE_NOTE}${WIRE_NOTE:+; }seg$((k + 1)): fid=${sf[$k]} off=${so[$k]} count=${sc[$k]} ${sk[$k]}${st[$k]:+ \"${st[$k]}\"}${sg[$k]:+ rcount=${sg[$k]}}"
     if [ "${sc[$k]}" -lt 1 ] || [ "${sc[$k]}" -gt "$iu" ]; then WIRE_WHY="segment $((k + 1)) count ${sc[$k]} is outside 1..$iu (iounit)"; return 1; fi
     if [ "$k" -gt 0 ] && [ "$((10#${so[$k]}))" != $((10#${so[$((k - 1))]} + sc[k - 1])) ]; then
       WIRE_WHY="segment $((k + 1)) at offset ${so[$k]} is not contiguous with the previous one"; return 1; fi
     sum=$((sum + sc[k]))
   done
   if [ "$sum" -gt "$len" ]; then WIRE_WHY="segments carry $sum bytes, the probe wrote $len"; return 1; fi
-  if [ "$len" -le "$iu" ] && [ "${sc[0]}" != "$len" ]; then WIRE_WHY="a $len-byte write travelled as ${sc[0]} bytes in its first segment"; return 1; fi
   if [ "$expect" = accept ]; then
     for ((k = 0; k < m; k++)); do
       [ "${sk[$k]}" = ok ] || { WIRE_WHY="segment $((k + 1)) was refused (${st[$k]}), the write had to be accepted"; return 1; }
@@ -416,49 +458,111 @@ wire_check() {
     case $t in 118|'*') ;; *) WIRE_WHY="spec '$expect' is not about a Twrite"; return 1;; esac
     [ "${sk[0]}" = err ] || { WIRE_WHY="the first segment was not refused (it was answered Rwrite)"; return 1; }
     [ "${st[0]}" = "$text" ] || { WIRE_WHY="the first segment's Rerror says \"${st[0]}\", wanted \"$text\""; return 1; }
-    [ "$m" -gt 1 ] && WIRE_NOTE="$WIRE_NOTE; $((m - 1)) further segment(s) after the refusal (recorded, not judged)"
+    for ((k = 1; k < m; k++)); do
+      [ "${sk[$k]}" = err ] || { WIRE_WHY="segment $((k + 1)) was accepted (Rwrite) after a refusal of the same write: contradictory replies"; return 1; }
+      [ "${st[$k]}" = "$text" ] || { WIRE_WHY="segment $((k + 1)) says \"${st[$k]}\" after a refusal with \"$text\": divergent errors"; return 1; }
+    done
+    [ "$m" -gt 1 ] && WIRE_NOTE="$WIRE_NOTE; $((m - 1)) further segment(s) after the refusal, all refused alike (recorded)"
   fi
+  # ---- attribution: what cannot be tied to ONE open fid for the whole call is ambiguous
+  if [ "$nopen" -gt 1 ]; then amb="more than one open (fids ${opens[*]}) inside the window: the fragments cannot be attributed to one call"; fi
+  for ((k = 1; k < m; k++)); do
+    [ "${sf[$k]}" = "${sf[0]}" ] || amb="${amb:+$amb; }the fragments use different fids (${sf[0]}, ${sf[$k]})"
+  done
+  if [ "$expect" != accept ]; then
+    local first=$len; [ "$first" -gt "$iu" ] && first=$iu
+    [ "${sc[0]}" = "$first" ] || amb="${amb:+$amb; }the refused first segment carries ${sc[0]} bytes, expected min(len, iounit)=$first: unusual segmentation, unknown how much was consumed"
+  fi
+  if [ -n "$amb" ]; then WIRE_WHY=$amb; return 2; fi
   return 0
 }
 
 # ---- per-case records ----------------------------------------------------------
-# oracle_record DESC N0 N1 "VERDICTS" PROBE_ARGS... : best effort for the file
-# itself, but its failure is reported to the caller (return 1) so that the
-# case can become inconclusive.
-oracle_record() {
-  local d=$1 n0=$2 n1=$3 v=$4 f slug i=0 p w
+# DIAG_DIR  where records go. Unset: recording is off by design.
+# DIAG_REQUIRED=1  (phase wdiag) the directory must exist and be the same one
+#   (DIAG_ID = "dev:inode" recorded when it was created) for every record; a
+#   record that cannot be written, completed and read back is an error.
+# oracle_record DESC N0 N1 "VERDICTS" PROBE_ARGS... : returns 1 and sets REC_WHY
+#   when the record could not be written completely.
+REC_WHY=""
+record_text() { # DESC N0 N1 VERDICTS ARGS...
+  local d=$1 n0=$2 n1=$3 v=$4 i=0 p w
   shift 4
-  [ -n "${DIAG_DIR:-}" ] && [ -d "$DIAG_DIR" ] || return 0
+  echo "case:       $d"
+  echo "probe args: $(redact_args "$@")"
+  echo "probe rc:   ${REC_RC:-?}"
+  echo "probe out:  ${REC_OUT//$'\n'/ | }"
+  echo "probe diag: (one line per system call; ret = value returned, errno only if ret < 0)"
+  if [ -n "${REC_DIAG:-}" ]; then printf '%s\n' "$REC_DIAG" | sed 's/^/  /'; else echo "  (none)"; fi
+  echo "log window: lines $((n0 + 1))..$n1 of ${LOG:-<no log>} (complete, not shortened)"
+  if [ -n "${LOG:-}" ] && [ "$n1" -gt "$n0" ]; then
+    [ -r "$LOG" ] || return 1
+    sed -n "$((n0 + 1)),${n1}p" "$LOG" | sed 's/^/  /'
+    [ "${PIPESTATUS[0]}" = 0 ] || return 1
+  fi
+  [ -n "${REC_WIRE:-}" ] && echo "wire:       $REC_WIRE   (what the server built as replies; not proof of delivery to the process)"
+  for p in ${STATE_PATHS:-}; do
+    eval "w=\${PRE_$i-<not taken>}"; echo "state before: $p: ${w:-<not taken>}"
+    eval "w=\${POST_$i-<not taken>}"; echo "state after:  $p: ${w:-<not taken>}"
+    i=$((i + 1))
+  done
+  [ -n "${REC_EVID:-}" ] && echo "evidence:   $REC_EVID"
+  echo "verdicts:   $v"
+  return 0
+}
+DIAG_SEQ=0
+oracle_record() {
+  local d=$1 f tmp slug body want got
+  REC_WHY=""
+  [ -n "${DIAG_DIR:-}" ] || return 0
+  if [ ! -d "$DIAG_DIR" ] || [ -L "$DIAG_DIR" ]; then
+    [ "${DIAG_REQUIRED:-0}" = 1 ] || return 0      # optional recording that is not there
+    REC_WHY="the evidence directory $DIAG_DIR is gone or is not a directory"; return 1
+  fi
+  if [ -n "${DIAG_ID:-}" ] && [ "$(stat -c %d:%i -- "$DIAG_DIR" 2>/dev/null)" != "$DIAG_ID" ]; then
+    REC_WHY="the evidence directory $DIAG_DIR is not the one that was created (identity changed)"; return 1
+  fi
   DIAG_SEQ=$((DIAG_SEQ + 1))
   slug=$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '_' | cut -c1-40)
   f=$(printf '%s/%03d-%s.txt' "$DIAG_DIR" "$DIAG_SEQ" "$slug")
-  {
-    echo "case:       $d"
-    echo "probe args: $(redact_args "$@")"
-    echo "probe rc:   ${REC_RC:-?}"
-    echo "probe out:  ${REC_OUT//$'\n'/ | }"
-    echo "probe diag: (one line per system call; ret = value returned, errno only if ret < 0)"
-    if [ -n "${REC_DIAG:-}" ]; then printf '%s\n' "$REC_DIAG" | sed 's/^/  /'; else echo "  (none)"; fi
-    echo "log window: lines $((n0 + 1))..$n1 of ${LOG:-<no log>} (complete, not shortened)"
-    if [ -n "${LOG:-}" ] && [ -r "$LOG" ] && [ "$n1" -gt "$n0" ]; then
-      sed -n "$((n0 + 1)),${n1}p" "$LOG" | sed 's/^/  /'
-    fi
-    [ -n "${REC_WIRE:-}" ] && echo "wire:       $REC_WIRE   (what the server built as replies; not proof of delivery to the process)"
-    for p in ${STATE_PATHS:-}; do
-      eval "w=\${PRE_$i-<not taken>}"; echo "state before: $p: ${w:-<not taken>}"
-      eval "w=\${POST_$i-<not taken>}"; echo "state after:  $p: ${w:-<not taken>}"
-      i=$((i + 1))
-    done
-    [ -n "${REC_EVID:-}" ] && echo "evidence:   $REC_EVID"
-    echo "verdicts:   $v"
-  } 2>/dev/null > "$f" || return 1
+  tmp=$(printf '%s/.%03d.tmp' "$DIAG_DIR" "$DIAG_SEQ")
+  body=$(record_text "$@"; echo "end-of-record") || { REC_WHY="the record text could not be composed"; return 1; }
+  if ! printf '%s\n' "$body" 2>/dev/null > "$tmp"; then REC_WHY="writing $tmp failed"; rm -f -- "$tmp"; return 1; fi
+  want=$(printf '%s\n' "$body" | sha256sum | cut -d' ' -f1)
+  got=$(sha256sum -- "$tmp" 2>/dev/null | cut -d' ' -f1)
+  if [ -z "$got" ] || [ "$got" != "$want" ]; then REC_WHY="the record written to $tmp does not read back intact"; rm -f -- "$tmp"; return 1; fi
+  if ! mv -f -- "$tmp" "$f" 2>/dev/null; then REC_WHY="completing the record $f failed"; rm -f -- "$tmp"; return 1; fi
+  if [ "$(tail -n 1 -- "$f" 2>/dev/null)" != "end-of-record" ]; then REC_WHY="the completed record $f is not readable"; return 1; fi
+  return 0
+}
+# diag_verify_all N : the evidence directory holds exactly N complete records,
+# numbered 001..N, in the directory that was created, and nothing else.
+diag_verify_all() {
+  local n=$1 i f c=0 e names
+  REC_WHY=""
+  if [ -z "${DIAG_DIR:-}" ] || [ ! -d "$DIAG_DIR" ] || [ -L "$DIAG_DIR" ]; then REC_WHY="the evidence directory is gone"; return 1; fi
+  if [ -n "${DIAG_ID:-}" ] && [ "$(stat -c %d:%i -- "$DIAG_DIR" 2>/dev/null)" != "$DIAG_ID" ]; then
+    REC_WHY="the evidence directory is not the one that was created"; return 1; fi
+  names=$(ls -A -- "$DIAG_DIR" 2>/dev/null) || { REC_WHY="cannot list the evidence directory"; return 1; }
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    c=$((c + 1))
+  done <<<"$names"
+  if [ "$c" != "$n" ]; then REC_WHY="the evidence directory holds $c entries, $n records expected: $(printf '%s' "$names" | tr '\n' ' ')"; return 1; fi
+  for ((i = 1; i <= n; i++)); do
+    f=$(compgen -G "$DIAG_DIR/$(printf '%03d' "$i")-*.txt" | head -n 1)
+    [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || { REC_WHY="record $(printf '%03d' "$i") is missing"; return 1; }
+    [ "$(tail -n 1 -- "$f" 2>/dev/null)" = "end-of-record" ] || { REC_WHY="record $f is incomplete (no end marker)"; return 1; }
+    grep -q '^case: ' "$f" && grep -q '^verdicts: ' "$f" && grep -q '^probe diag: ' "$f" || { REC_WHY="record $f lacks its case, diagnostic or verdict lines"; return 1; }
+    grep -q '^evidence:   complete and consistent$' "$f" || { REC_WHY="record $f does not carry complete, consistent evidence"; return 1; }
+  done
   return 0
 }
 
 # Starts a case: every field of the previous one is gone.
 oracle_case_reset() {
   local i=0 p
-  ORACLE_WHY=""; REC_RC=""; REC_OUT=""; REC_DIAG=""; REC_EVID=""; REC_WIRE=""
+  ORACLE_WHY=""; REC_RC=""; REC_OUT=""; REC_DIAG=""; REC_EVID=""; REC_WIRE=""; REC_WHY=""
   EVID_WHY=""; WIRE_WHY=""; WIRE_NOTE=""; EVID_WRITE_RET=""; EVID_WANT=""
   R_STATUS=""; R_STAGE=""; R_ERRNO=""
   RUN_RC=0; RUN_OUT=""; RUN_DIAG=""
@@ -468,10 +572,12 @@ oracle_case_reset() {
   done
 }
 
-# Runs one precondition/postcondition command (CTL_*). 0 = holds.
-ctl_run() { # NAME ARRAY-COPY... ; sets ORACLE_WHY
+# Runs one precondition/postcondition command (CTL_*). 0 = holds. A check that
+# could not READ (as opposed to one that read something different) sets CTL_STRUCT=1.
+CTL_WHY=""; CTL_STRUCT=0
+ctl_run() { # command and arguments
   [ $# -gt 0 ] || return 0
-  CTL_WHY=""
+  CTL_WHY=""; CTL_STRUCT=0
   if ! "$@"; then ORACLE_WHY="${CTL_WHY:-$1 failed}"; return 1; fi
   return 0
 }
@@ -480,35 +586,46 @@ ctl_run() { # NAME ARRAY-COPY... ; sets ORACLE_WHY
 oracle_inconclusive() { # DESC WHY
   EVIDENCE_BROKEN=1
   bad "$1" "INCONCLUSIVE: $2"
-  oracle_abort "evidence is incomplete or inconsistent ($1: $2)"
+  oracle_abort "evidence is incomplete, ambiguous or inconsistent ($1: $2)"
+}
+
+# The checks before a probe, with the trust gate between every group of reads
+# (the gap between them is the only thing the gate cannot close; it is kept as
+# small as the operations allow). Uses the caller's local array "pre".
+# 0 = ready. Otherwise ORACLE_WHY and PRESTAGE_KIND (trust | session | state).
+PRESTAGE_KIND=""
+oracle_prestage() {
+  PRESTAGE_KIND=""
+  if ! oracle_trust; then PRESTAGE_KIND=trust; ORACLE_WHY="trust in the mount was lost ($TRUST_WHY); nothing was done"; return 1; fi
+  if [ -n "${ALIVE:-}" ] && ! $ALIVE; then PRESTAGE_KIND=session; ORACLE_WHY="the session is not functional before the probe"; return 1; fi
+  if ! oracle_trust; then PRESTAGE_KIND=trust; ORACLE_WHY="trust in the mount was lost ($TRUST_WHY); nothing further was done"; return 1; fi
+  if [ ${#pre[@]} -gt 0 ] && ! ctl_run "${pre[@]}"; then
+    PRESTAGE_KIND=state; [ "$TRUST_LOST" = 1 ] && PRESTAGE_KIND=trust; return 1; fi
+  if ! oracle_trust; then PRESTAGE_KIND=trust; ORACLE_WHY="trust in the mount was lost ($TRUST_WHY); nothing further was done"; return 1; fi
+  if ! take_state PRE; then PRESTAGE_KIND=state; [ "$TRUST_LOST" = 1 ] && PRESTAGE_KIND=trust; return 1; fi
+  # the interval between the checks above and the probe is as short as it can be
+  if ! oracle_trust; then PRESTAGE_KIND=trust; ORACLE_WHY="trust in the mount was lost ($TRUST_WHY); the probe was not run"; return 1; fi
+  return 0
 }
 
 # Shared body. $1 = expect|observe ; the rest is documented above.
 oracle_run() {
-  local mode=$1 d=$2 want_stage=$3 want_errno=$4 spec=$5 n0 n1 ev0 ev1 rc out i p v w
-  local cv=PASS cw="" pv=PASS pw="" sv=PASS sw="" client_ok=1 vt arc aout evid="n/a" is_wseq=0
+  local mode=$1 d=$2 want_stage=$3 want_errno=$4 spec=$5 n0 n1 ev0 ev1 rc out i p v w wrc
+  local cv=PASS cw="" pv=PASS pw="" sv=PASS sw="" client_ok=1 vt arc aout evid="n/a" is_wseq=0 struct_why=""
   local -a pre=() post=()
   shift 5
   pre=("${CTL_PRE[@]+"${CTL_PRE[@]}"}"); post=("${CTL_POST[@]+"${CTL_POST[@]}"}")
   CTL_PRE=(); CTL_POST=()
   [ "$1" = wseq ] && is_wseq=1
   oracle_case_reset
-  # H1: nothing is done to the mount unless it is still exactly ours
-  if ! oracle_trust; then
-    bad "$d" "precondition: trust in the mount was lost ($TRUST_WHY); nothing was done"
-    oracle_abort "trust in the mount was lost before '$d': $TRUST_WHY"; return 1
-  fi
   ev0=$(log_events)
-  if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
-    bad "$d" "precondition: the session is not functional before the probe"; return 1
-  fi
-  if [ ${#pre[@]} -gt 0 ] && ! ctl_run "${pre[@]}"; then
-    bad "$d" "precondition: $ORACLE_WHY"; return 1; fi
-  take_state PRE || { bad "$d" "precondition: $ORACLE_WHY"; return 1; }
-  # the interval between the checks above and the probe is as short as it can be
-  if ! oracle_trust; then
-    bad "$d" "precondition: trust in the mount was lost ($TRUST_WHY); the probe was not run"
-    oracle_abort "trust in the mount was lost before the probe of '$d': $TRUST_WHY"; return 1
+  # H1: nothing is done to the mount unless it is still exactly ours, checked
+  # between every group of operations
+  if ! oracle_prestage; then
+    bad "$d" "precondition: $ORACLE_WHY"
+    if [ "$PRESTAGE_KIND" = trust ]; then oracle_abort "trust in the mount was lost before '$d': ${TRUST_WHY:-$ORACLE_WHY}"
+    elif [ "${ORACLE_STRICT:-0}" = 1 ]; then oracle_abort "structural precondition failure of '$d' ($PRESTAGE_KIND): $ORACLE_WHY"; fi
+    return 1
   fi
   n0=$(log_count)
   run_probe "${PROBE_TIMEOUT:-30}" "$@"; out=$RUN_OUT; rc=$RUN_RC
@@ -540,8 +657,13 @@ oracle_run() {
     pv="n/a"
   elif [ $is_wseq = 1 ]; then
     local woff=$4 wl; wl=$(wseq_len "$5"); [ "$woff" = "-" ] && woff=0
-    if wire_check "$n0" "$n1" "$spec" "$woff" "$wl"; then REC_WIRE=$WIRE_NOTE
-    else pv=FAIL; pw=$WIRE_WHY; REC_WIRE="${WIRE_NOTE:+$WIRE_NOTE; }NOT CORRELATED: $WIRE_WHY"; fi
+    wire_check "$n0" "$n1" "$spec" "$woff" "$wl"; wrc=$?
+    case $wrc in
+      0) REC_WIRE=$WIRE_NOTE;;
+      2) pv=INCONCLUSIVE; pw=$WIRE_WHY; REC_WIRE="${WIRE_NOTE:+$WIRE_NOTE; }AMBIGUOUS: $WIRE_WHY"
+         if [ "$evid" != INCOMPLETE ]; then evid=INCOMPLETE; EVID_WHY="ambiguous wire evidence: $WIRE_WHY"; REC_EVID="INCOMPLETE: $EVID_WHY"; fi;;
+      *) pv=FAIL; pw=$WIRE_WHY; REC_WIRE="${WIRE_NOTE:+$WIRE_NOTE; }NOT CORRELATED: $WIRE_WHY";;
+    esac
   elif ! rerror_in_window "$n0" "$n1" "$spec"; then
     pv=FAIL; pw=$ORACLE_WHY
   fi
@@ -551,11 +673,12 @@ oracle_run() {
     sv=SKIPPED; sw="not safe to touch the mount again ($TRUST_WHY); no further operation was made"
   else
     if [ -n "${ALIVE:-}" ] && ! $ALIVE; then
-      sv=FAIL
+      sv=FAIL; struct_why="the session no longer works"
       if [ "$client_ok" = 1 ]; then sw="refused as wanted ($R_ERRNO) but the session no longer works"
       else sw="the session no longer works"; fi
     fi
-    if take_state POST; then
+    if ! oracle_trust; then sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"
+    elif take_state POST; then
       i=0
       for p in ${STATE_PATHS:-}; do
         eval "v=\$PRE_$i; w=\$POST_$i"
@@ -564,12 +687,20 @@ oracle_run() {
         fi
         i=$((i + 1))
       done
+    elif [ "$TRUST_LOST" = 1 ]; then
+      sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"
     else
-      sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"
+      sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"; struct_why="the state could not be sampled afterwards: $ORACLE_WHY"
     fi
-    if [ ${#post[@]} -gt 0 ] && ! ctl_run "${post[@]}"; then
-      sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"; fi
+    if [ "$sv" != SKIPPED ] && [ ${#post[@]} -gt 0 ]; then
+      if ! oracle_trust; then sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"
+      elif ! ctl_run "${post[@]}"; then
+        if [ "$TRUST_LOST" = 1 ]; then sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"
+        else sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"; [ "$CTL_STRUCT" = 1 ] && struct_why="the state could not be read afterwards: $ORACLE_WHY"; fi
+      fi
+    fi
     for p in ${ABSENT_PATHS:-}; do
+      [ "$sv" = SKIPPED ] && break
       if ! oracle_trust; then sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"; break; fi
       run_probe "${BOUND:-15}" stat "$p"; arc=$RUN_RC; aout=$RUN_OUT
       if [ "$arc" != 1 ] || [ "$aout" != "RESULT v1 status=err stage=stat errno=ENOENT" ]; then
@@ -581,13 +712,15 @@ oracle_run() {
     ev1=$(log_events)
     if [ "$ev0" != "$ev1" ]; then
       sv=FAIL; sw="${sw:+$sw; }connection changed (admit/close in the server log) between the first and last check"
+      struct_why="the connection changed"
     fi
   fi
 
   vt="client=$cv protocol=$pv state=$sv"
   [ "$evid" != "n/a" ] && vt="$vt evidence=$evid"
   if ! oracle_record "$d" "$n0" "$n1" "$vt" "$@"; then
-    EVIDENCE_BROKEN=1; evid=INCOMPLETE; REC_EVID="the record file could not be written"
+    EVID_WHY="the record could not be completed: $REC_WHY"
+    evid=INCOMPLETE; REC_EVID="INCOMPLETE: $EVID_WHY"
   fi
   if [ "$evid" = INCOMPLETE ]; then
     oracle_inconclusive "$d" "${EVID_WHY:-$REC_EVID}; $vt${cw:+; client: $cw}${pw:+; protocol: $pw}${sw:+; state: $sw}"
@@ -599,6 +732,10 @@ oracle_run() {
   fi
   if [ "$cv" != PASS ] || [ "$pv" = FAIL ] || [ "$sv" != PASS ]; then
     bad "$d" "$vt${cw:+; client: $cw}${pw:+; protocol: $pw}${sw:+; state: $sw}"
+    # a divergence of the CLIENT or of the server's answer is a diagnostic result and the
+    # run goes on; a failure of the session, of the state sampling or of the connection is
+    # structural and ends the body
+    if [ -n "$struct_why" ] && [ "${ORACLE_STRICT:-0}" = 1 ]; then oracle_abort "structural failure in '$d': $struct_why"; fi
     return 1
   fi
   if [ "$mode" = expect ]; then
@@ -615,32 +752,26 @@ observe_errno() { local d=$1 st=$2 sp=$3; shift 3;         oracle_run observe "$
 # A control: the write must be ACCEPTED, with proof from every side:
 #   client    RESULT ok, rc 0, the write returned every requested byte, and every
 #             later call (fstat, fsync, close) succeeded;
-#   protocol  the Twrite segments (see wire_check "accept"): same connection, an
+#   protocol  the Twrite segments (see wire_check "accept"): same connection, one
 #             open fid of this probe, contiguous offsets, rcount == count, total
-#             == the bytes asked;
+#             == the bytes asked, every reply of the right type;
 #   state     CTL_PRE held before, CTL_POST holds after (content/size/hash the
 #             caller can compute independently), session alive, SAFE, same
 #             connection.
 #   evidence  the DIAG record is complete and coherent.
 expect_write_ok() {
-  local d=$1 n0 n1 ev0 ev1 rc out cv=PASS cw="" pv=PASS pw="" sv=PASS sw="" evid=OK woff wl vt
+  local d=$1 n0 n1 ev0 ev1 rc out cv=PASS cw="" pv=PASS pw="" sv=PASS sw="" evid=OK woff wl vt wrc
   local -a pre=() post=()
   shift
   pre=("${CTL_PRE[@]+"${CTL_PRE[@]}"}"); post=("${CTL_POST[@]+"${CTL_POST[@]}"}")
   CTL_PRE=(); CTL_POST=()
   oracle_case_reset
   if [ "$1" != wseq ]; then bad "$d" "expect_write_ok needs a wseq probe"; return 1; fi
-  if ! oracle_trust; then
-    bad "$d" "precondition: trust in the mount was lost ($TRUST_WHY); nothing was done"
-    oracle_abort "trust in the mount was lost before '$d': $TRUST_WHY"; return 1
-  fi
   ev0=$(log_events)
-  if [ -n "${ALIVE:-}" ] && ! $ALIVE; then bad "$d" "precondition: the session is not functional before the probe"; return 1; fi
-  if [ ${#pre[@]} -gt 0 ] && ! ctl_run "${pre[@]}"; then bad "$d" "precondition: $ORACLE_WHY"; return 1; fi
-  take_state PRE || { bad "$d" "precondition: $ORACLE_WHY"; return 1; }
-  if ! oracle_trust; then
-    bad "$d" "precondition: trust in the mount was lost ($TRUST_WHY); the probe was not run"
-    oracle_abort "trust in the mount was lost before the probe of '$d': $TRUST_WHY"; return 1
+  if ! oracle_prestage; then
+    bad "$d" "precondition: $ORACLE_WHY"
+    if [ "$PRESTAGE_KIND" = trust ]; then oracle_abort "trust in the mount was lost before '$d': ${TRUST_WHY:-$ORACLE_WHY}"; fi
+    return 1
   fi
   n0=$(log_count)
   run_probe "${PROBE_TIMEOUT:-30}" "$@"; out=$RUN_OUT; rc=$RUN_RC
@@ -657,22 +788,37 @@ expect_write_ok() {
   fi
   # protocol
   woff=$4; wl=$(wseq_len "$5"); [ "$woff" = "-" ] && woff=0
-  if wire_check "$n0" "$n1" accept "$woff" "$wl"; then REC_WIRE=$WIRE_NOTE
-  else pv=FAIL; pw=$WIRE_WHY; REC_WIRE="${WIRE_NOTE:+$WIRE_NOTE; }NOT CORRELATED: $WIRE_WHY"; fi
+  wire_check "$n0" "$n1" accept "$woff" "$wl"; wrc=$?
+  case $wrc in
+    0) REC_WIRE=$WIRE_NOTE;;
+    2) pv=INCONCLUSIVE; pw=$WIRE_WHY; REC_WIRE="${WIRE_NOTE:+$WIRE_NOTE; }AMBIGUOUS: $WIRE_WHY"
+       if [ "$evid" != INCOMPLETE ]; then evid=INCOMPLETE; EVID_WHY="ambiguous wire evidence: $WIRE_WHY"; REC_EVID="INCOMPLETE: $EVID_WHY"; fi;;
+    *) pv=FAIL; pw=$WIRE_WHY; REC_WIRE="${WIRE_NOTE:+$WIRE_NOTE; }NOT CORRELATED: $WIRE_WHY";;
+  esac
   # state
   if ! oracle_trust; then
     sv=SKIPPED; sw="not safe to touch the mount again ($TRUST_WHY); no further operation was made"
   else
     if [ -n "${ALIVE:-}" ] && ! $ALIVE; then sv=FAIL; sw="the session no longer works"; fi
-    if take_state POST; then :; else sv=FAIL; sw="${sw:+$sw; }after the write: $ORACLE_WHY"; fi
-    if [ ${#post[@]} -gt 0 ] && ! ctl_run "${post[@]}"; then
-      sv=FAIL; sw="${sw:+$sw; }the write did not leave the expected data: $ORACLE_WHY"; fi
+    if ! oracle_trust; then sv=SKIPPED; sw="not safe to touch the mount again ($TRUST_WHY)"
+    elif ! take_state POST; then
+      if [ "$TRUST_LOST" = 1 ]; then sv=SKIPPED; sw="not safe to touch the mount again ($TRUST_WHY)"
+      else sv=FAIL; sw="${sw:+$sw; }after the write: $ORACLE_WHY"; fi
+    fi
+    if [ "$sv" != SKIPPED ] && [ ${#post[@]} -gt 0 ]; then
+      if ! oracle_trust; then sv=SKIPPED; sw="not safe to touch the mount again ($TRUST_WHY)"
+      elif ! ctl_run "${post[@]}"; then
+        if [ "$TRUST_LOST" = 1 ]; then sv=SKIPPED; sw="not safe to touch the mount again ($TRUST_WHY)"
+        else sv=FAIL; sw="${sw:+$sw; }the write did not leave the expected data: $ORACLE_WHY"; fi
+      fi
+    fi
     ev1=$(log_events)
     if [ "$ev0" != "$ev1" ]; then sv=FAIL; sw="${sw:+$sw; }connection changed (admit/close in the server log)"; fi
   fi
   vt="client=$cv protocol=$pv state=$sv evidence=$evid"
   if ! oracle_record "$d" "$n0" "$n1" "$vt" "$@"; then
-    evid=INCOMPLETE; REC_EVID="the record file could not be written"
+    EVID_WHY="the record could not be completed: $REC_WHY"
+    evid=INCOMPLETE; REC_EVID="INCOMPLETE: $EVID_WHY"
   fi
   if [ "$evid" = INCOMPLETE ]; then
     oracle_inconclusive "$d" "${EVID_WHY:-$REC_EVID}; $vt${cw:+; client: $cw}${pw:+; protocol: $pw}${sw:+; state: $sw}"

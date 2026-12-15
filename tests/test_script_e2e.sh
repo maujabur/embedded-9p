@@ -109,7 +109,7 @@ server_gone && t_ok || t_bad "wdiag: server still listening"
 grep -q 'step=write ret=2 errno=- want=2' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the write return"
 grep -q 'step=fsync ret=0' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the fsync result"
 grep -q 'step=write ret=-1 errno=EIO want=2' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no refusal record"
-grep -l 'wire:       seg1: off=0 count=4072 ok rcount=4072' "$T"/out/diag/*.txt >/dev/null && t_ok || t_bad "wdiag: no record carries the wire correlation"
+grep -lE 'wire:       seg1: fid=[0-9]+ off=0 count=4072 ok rcount=4072' "$T"/out/diag/*.txt >/dev/null && t_ok || t_bad "wdiag: no record carries the wire correlation"
 grep -qE 'data 4096 bytes' "$T"/out/diag/*.txt && grep -qE 'data 4072 bytes' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: effective sizes not recorded"
 
 # A phenomenon of M002-F A: the client got zero bytes; it must stay a FAILURE, body continues
@@ -168,6 +168,42 @@ wd_world; export FK_MODE=nodiag; wd_run
 has "H2 nodiag: inconclusive and stopped" "INCONCLUSIVE" "$OUTTXT"
 want "H2 nodiag: stopped at the first control" "$(wseqs)" 1
 unset FK_MODE
+
+# ---- M002-K: J1 (records are mandatory), J2 (contradictory replies), J3 (reply types)
+# J1: the evidence directory disappears, is replaced, or a record vanishes: never a positive result
+wd_world; export FK_HOOK_AT=1 FK_HOOK='mv "$OUT/diag" "$OUT/away"'; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "J1 evidence directory moved away: the run must not exit 0"
+has "J1 moved: inconclusive" "INCONCLUSIVE" "$OUTTXT"
+hasnt "J1 moved: no global success line" "RESULT: 11 passed, 0 failed" "$OUTTXT"
+want "J1 moved: the body stopped at the first case" "$(wseqs)" 1
+hasnt "J1 moved" "RESIDUE" "$OUTTXT"
+wd_world; export FK_HOOK_AT=1 FK_HOOK='mv "$OUT/diag" "$OUT/away"; mkdir "$OUT/diag"'; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "J1 evidence directory replaced: must not exit 0"
+has "J1 replaced: inconclusive (identity changed)" "INCONCLUSIVE" "$OUTTXT"
+want "J1 replaced: stopped at the first case" "$(wseqs)" 1
+wd_world; export FK_HOOK_AT=3 FK_HOOK='chmod 555 "$OUT/diag"'; wd_run
+if [ "$(id -u)" != 0 ]; then
+  [ "$RC" != 0 ] && t_ok || t_bad "J1 unwritable evidence directory: must not exit 0"
+  want "J1 unwritable: stopped at the case whose record failed" "$(wseqs)" 3
+  chmod 755 "$T/out/diag"
+fi
+wd_world; export FK_HOOK_AT=10 FK_HOOK='rm -f "$OUT"/diag/003-*'; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "J1 a record vanished before the end: must not exit 0"
+hasnt "J1 vanished: no global success line" "RESULT: 11 passed, 0 failed" "$OUTTXT"
+has "J1 vanished: the final verification says why" "records" "$OUTTXT"
+want "J1 vanished: all ten writes had been made" "$(wseqs)" 10
+# J2: Rerror first, then an Rwrite for the rest of the same write
+wd_world; export FK_MODE=contradict; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "J2 contradictory replies must not exit 0"
+hasnt "J2: no global success line" "RESULT: 11 passed, 0 failed" "$OUTTXT"
+has "J2: the contradiction is named" "after a refusal" "$OUTTXT"
+unset FK_MODE
+# J3: an Rread answering a Twrite
+wd_world; export FK_MODE=rread; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "J3 Rread to a Twrite must not exit 0"
+hasnt "J3: no control passes" "PASS  led '1'" "$OUTTXT"
+want "J3: the body stopped at the first control" "$(wseqs)" 1
+unset FK_MODE FK_HOOK_AT FK_HOOK
 
 # H4: configuration other than the one of M002-F A stops the run before anything
 for cfg in "SERVER_ARGS=--conns 4 --waiting 1 --grace-ms 3000" "SERVER_ARGS=--msize 8192 --conns 1 --waiting 1" "SERVER_ARGS=--msize 4096 --conns 2 --waiting 1" "MSIZE=4096" "EXPECT_NEGOTIATED=8192"; do

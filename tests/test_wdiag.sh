@@ -78,9 +78,9 @@ run ctl_scratch "h0 control 1 byte" 0 1 A
 verdict ok "harness: a faithful control passes with all four verdicts" "client=PASS protocol=PASS state=PASS evidence=OK"
 run ctl_scratch "h0b control 4072 + fsync" 0 4072 C fsync
 verdict bad "harness: the second control starts from the first one's leftovers" "precondition"
-world; run ctl_scratch "h0c control 4072" 0 4072 B; verdict ok "harness: 4072 bytes, one segment" "seg1: off=0 count=4072 ok rcount=4072"
+world; run ctl_scratch "h0c control 4072" 0 4072 B; verdict ok "harness: 4072 bytes, one segment" "seg1: fid=[0-9]+ off=0 count=4072 ok rcount=4072"
 world; run ctl_scratch "h0d control 4096 (4072 + 24)" 0 4096 D
-verdict ok "H3 fragmentation: 4072 + 24 accepted as two contiguous segments" "seg1: off=0 count=4072 ok rcount=4072; seg2: off=4072 count=24 ok rcount=24"
+verdict ok "H3 fragmentation: 4072 + 24 accepted as two contiguous segments" "seg1: fid=[0-9]+ off=0 count=4072 ok rcount=4072; seg2: fid=[0-9]+ off=4072 count=24 ok rcount=24"
 world; run refuse_scratch "h0e refusal" 16384 4096
 verdict ok "harness: a faithful refusal passes" "client=PASS protocol=PASS state=PASS evidence=OK"
 world; run refuse_led "h0f refusal" $'2\n'
@@ -129,11 +129,11 @@ unset FK_MODE
 OPEN="[1.100]   $PEER T112 -> R113 (24 bytes) [tag=3 fid=100]"
 W() { # TYPE RESP IDS [PEER]
   printf '[1.2]   %s T%s -> %s %s\n' "${4:-$PEER}" "$1" "$2" "$3"; }
-wire() { # NAME want(ok|bad) regex EXPECT OFF LEN  (window on stdin, after the open line)
+wire() { # NAME want(ok|bad|amb) regex EXPECT OFF LEN  (window on stdin, after the open line)
   local name=$1 w=$2 re=$3 ex=$4 off=$5 len=$6 n
   { printf '[1.0] admit  %s\n' "$PEER"; echo "$OPEN"; cat; } > "$LOG"
   n=$(wc -l < "$LOG")
-  if wire_check 1 "$n" "$ex" "$off" "$len"; then r=ok; WIRE_WHY=""; else r=bad; fi
+  wire_check 1 "$n" "$ex" "$off" "$len"; case $? in 0) r=ok; WIRE_WHY="";; 2) r=amb;; *) r=bad;; esac
   if [ "$r" = "$w" ] && { [ -z "$re" ] || [[ "$WIRE_WHY" =~ $re ]]; }; then t_ok; else t_bad "wire $name: wanted $w /$re/ got $r: $WIRE_WHY"; fi
 }
 # (the window starts at line 2, so the admit line is outside it)
@@ -146,10 +146,10 @@ wire "refusal as expected" ok "" "118:No space left on device" 16384 4096 < <(W 
 wire "wrong offset" bad "first Twrite at offset 16384, the probe asked for 0" "118:No space left on device" 0 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]")
 wire "fid not opened by this probe" bad "did not open" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=101 off=16384 count=4072]")
 wire "fid clunked before the write (reused number)" bad "did not open" "118:No space left on device" 16384 4096 < <({ W 120 'R121 (7 bytes)' "[tag=8 fid=100]"; W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; })
-wire "a second open of the same fid number in the window" ok "" "118:No space left on device" 16384 4096 < <({ W 112 'R113 (24 bytes)' "[tag=4 fid=100]"; W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; })
+wire "a second open of the same fid number in the window is ambiguous" amb "more than one open" "118:No space left on device" 16384 4096 < <({ W 112 'R113 (24 bytes)' "[tag=4 fid=100]"; W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; })
 wire "another connection in the window" bad "more than one connection|connection" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]" "127.0.0.1:40001")
 wire "a connection event inside the window" bad "unrecognised line" "118:No space left on device" 16384 4096 < <({ echo "[1.3] close  $PEER (peer left)"; W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; })
-wire "count too small for a single-segment write" bad "travelled as 99" "118:No space left on device" 16384 4000 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=99]")
+wire "refusal of fewer bytes than min(len, iounit) is ambiguous" amb "unusual segmentation" "118:No space left on device" 16384 4000 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=99]")
 wire "count above the iounit" bad "outside 1..4072" "118:No space left on device" 16384 5000 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=5000]")
 wire "NOTAG on a Twrite" bad "NOTAG" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=65535 fid=100 off=16384 count=4072]")
 wire "Twrite line without ids" bad "lacks tag" "118:No space left on device" 16384 4096 < <(printf '[1.2]   %s T118 -> %s\n' "$PEER" "$ERR")
@@ -162,6 +162,28 @@ wire "accept: only 4072 of 4096 reached the server" bad "accepted 4072 of 4096" 
 wire "accept: rcount differs from count" bad "rcount=4000" accept 0 4072 < <({ W 118 "$RW" "[tag=9 fid=100 off=0 count=4072 rcount=4000]"; })
 wire "accept: a refused segment" bad "was refused" accept 0 4072 < <({ W 118 "$ERR" "[tag=9 fid=100 off=0 count=4072]"; })
 wire "accept: more bytes than were written" bad "carry 4172" accept 0 4096 < <({ W 118 "$RW" "[tag=9 fid=100 off=0 count=4072 rcount=4072]"; W 118 "$RW" "[tag=10 fid=100 off=4072 count=100 rcount=100]"; })
+# J2: a refusal followed by contradictory replies to the SAME write
+wire "J2 Rerror then Rwrite for the rest (the audit's counterexample)" bad "accepted \(Rwrite\) after a refusal" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; W 118 "$RW" "[tag=11 fid=100 off=20456 count=24 rcount=24]")
+wire "J2 Rerror then another error text" bad "divergent errors" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; W 118 'Rerror "permission denied"' "[tag=10 fid=100 off=20456 count=24]")
+wire "J2 two refusals alike are tolerated" ok "" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; W 118 "$ERR" "[tag=9 fid=100 off=20456 count=24]")
+wire "J2 clunk and reopen of the same fid number between fragments is ambiguous" amb "more than one open" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; W 120 'R121 (7 bytes)' "[tag=8 fid=100]"; W 112 'R113 (24 bytes)' "[tag=4 fid=100]"; W 118 "$ERR" "[tag=10 fid=100 off=20456 count=24]")
+wire "J2 the second fragment moves to another open fid is ambiguous" amb "more than one open|different fids" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; W 112 'R113 (24 bytes)' "[tag=4 fid=101]"; W 118 "$ERR" "[tag=10 fid=101 off=20456 count=24]")
+wire "J2 accept: the second fragment on another fid is ambiguous" amb "more than one open|different fids" accept 0 4096 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=4072 rcount=4072]"; W 112 'R113 (24 bytes)' "[tag=4 fid=101]"; W 118 "$RW" "[tag=10 fid=101 off=4072 count=24 rcount=24]")
+wire "J2 accept: a clunk between the fragments" bad "already clunked" accept 0 4096 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=4072 rcount=4072]"; W 120 'R121 (7 bytes)' "[tag=8 fid=100]"; W 118 "$RW" "[tag=10 fid=100 off=4072 count=24 rcount=24]")
+wire "J2 accept: tags reused across sequential fragments are fine" ok "" accept 0 4096 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=4072 rcount=4072]"; W 118 "$RW" "[tag=9 fid=100 off=4072 count=24 rcount=24]")
+wire "J2 a refusal for a different connection's peer after the first" bad "not the connection of the mount" "118:No space left on device" 16384 4096 < <(W 118 "$ERR" "[tag=9 fid=100 off=16384 count=4072]"; W 118 "$ERR" "[tag=9 fid=100 off=20456 count=24]" 127.0.0.1:40009)
+# J3: reply types
+wire "J3 Rread (R117) to a Twrite" bad "T118 was answered with R117" accept 0 1 < <(W 118 'R117 (11 bytes)' "[tag=9 fid=100 off=0 count=1 rcount=1]")
+wire "J3 Ropen (R113) to a Twrite" bad "T118 was answered with R113" accept 0 1 < <(W 118 'R113 (11 bytes)' "[tag=9 fid=100 off=0 count=1 rcount=1]")
+wire "J3 Rclunk (R121) to a Topen" bad "T112 was answered with R121" accept 0 1 < <(printf '[1.1]   %s T112 -> R121 (7 bytes) [tag=3 fid=102]\n' "$PEER"; W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]")
+wire "J3 an intermediate Tstat answered with Rread" bad "T124 was answered with R117" accept 0 1 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]"; W 124 'R117 (50 bytes)' "[tag=12 fid=100]")
+wire "J3 an intermediate Twalk answered with Ropen" bad "T110 was answered with R113" accept 0 1 < <(W 110 'R113 (24 bytes)' "[tag=2 fid=1]"; W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]")
+wire "J3 the clunk answered with Rwrite" bad "T120 was answered with R119" accept 0 1 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]"; W 120 'R119 (7 bytes)' "[tag=12 fid=100]")
+wire "J3 an unknown request type" bad "T99 was answered|which is not its reply" accept 0 1 < <(W 99 'R100 (7 bytes)' "[tag=2 fid=1]"; W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]")
+wire "J3 an Rwrite of the wrong size" bad "Rwrite of 12 bytes" accept 0 1 < <(W 118 'R119 (12 bytes)' "[tag=9 fid=100 off=0 count=1 rcount=1]")
+wire "J3 an Rwrite without rcount" bad "rcount=<none>" accept 0 1 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=1]")
+wire "J3 the intermediate walk and stat with the right replies are fine" ok "" accept 0 1 < <(W 110 'R111 (13 bytes)' "[tag=2 fid=1]"; W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]"; W 124 'R125 (50 bytes)' "[tag=12 fid=100]"; W 120 'R121 (7 bytes)' "[tag=13 fid=100]")
+wire "J3 Tread with its Rread alongside a good write is not an error" ok "" accept 0 1 < <(W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]"; W 116 'R117 (20 bytes)' "[tag=12 fid=100 off=0 count=10 rcount=10]")
 wire "empty window after the open" bad "no Twrite" accept 0 1 < <(printf '')
 # the open itself refused, or no open in the window at all
 { printf '[1.0] admit  %s\n' "$PEER"; W 118 "$RW" "[tag=9 fid=100 off=0 count=1 rcount=1]"; } > "$LOG"
@@ -175,48 +197,78 @@ wire_check 1 3 accept 0 1 && t_ok || t_bad "wire: the mount's own connection is 
 SESSION_PEER=$PEER
 
 # ================== H1: trust must hold before, during and after
+# SAFE is "the file $UNTRUSTED does not exist"; the double (or a hook) creates it.
+export UNTRUSTED=$T/untrusted
+safe_flag() { if [ -e "$UNTRUSTED" ]; then SAFE_WHY="the mount at $M is no longer ours"; return 1; fi; return 0; }
+lose() { : > "$UNTRUSTED"; }
+nprobes() { grep -c '^wseq' "$FK_CALLS"; }
 unsafe_now() { SAFE_WHY="the mount at $M is no longer ours"; return 1; }
 world; PROBE=$FK SAFE=unsafe_now run ctl_scratch "H1 initial loss, control" 0 1 A
 verdict bad "H1: with no trust nothing is run (control)" "trust in the mount was lost.*nothing was done"
-want "H1: no probe ran" "$(grep -c '^wseq' "$FK_CALLS")" 0
+want "H1: no probe ran" "$(nprobes)" 0
 want "H1: the body is stopped by the hook" "$HOOK_N" 1
 want "H1: TRUST_LOST" "$TRUST_LOST" 1
 world; SAFE=unsafe_now run refuse_scratch "H1 initial loss, refusal" 16384 4096
 verdict bad "H1: with no trust nothing is run (refusal)" "trust in the mount was lost.*nothing was done"
-want "H1: no probe ran (refusal)" "$(grep -c '^wseq' "$FK_CALLS")" 0
+want "H1: no probe ran (refusal)" "$(nprobes)" 0
 want "H1: no probe, no log line, scratch intact" "$(sha256sum "$M/scratch" | cut -d' ' -f1)" "$REF_SHA"
 cnt_alive=0; counting_alive() { cnt_alive=$((cnt_alive + 1)); return 0; }
 world; cnt_alive=0; ALIVE=counting_alive SAFE=unsafe_now run refuse_led "H1 ALIVE not consulted" $'2\n'
 want "H1: not even the session probe (ALIVE) touches a mount in doubt" "$cnt_alive" 0
-# lost between the preconditions and the probe
-sn=0; lost_second() { sn=$((sn + 1)); if [ "$sn" -ge 2 ]; then SAFE_WHY="identity changed"; return 1; fi; return 0; }
-world; sn=0; SAFE=lost_second run refuse_scratch "H1 loss before the probe" 16384 4096
-verdict bad "H1: trust re-checked immediately before the probe" "the probe was not run"
-want "H1: ... and it did not run" "$(grep -c '^wseq' "$FK_CALLS")" 0
-# lost after the first case's probe: the NEXT case does nothing
-sn=0; lost_after() { sn=$((sn + 1)); if [ "$sn" -ge 4 ]; then SAFE_WHY="a mount appeared below"; return 1; fi; return 0; }
-world; sn=0; SAFE=lost_after
-RES=""; HOOK_N=0; TRUST_LOST=0; refuse_scratch "H1 case one" 16384 1 >/dev/null; verdict ok "H1: first case runs while trusted" ""
+# the session check succeeds but changes the trust signal (audit M002-J): the NEXT group does not run
+flip_alive() { lose; return 0; }
+rm -f "$UNTRUSTED"; world; ALIVE=flip_alive SAFE=safe_flag run refuse_scratch "H1 ALIVE flips trust" 16384 4096
+verdict bad "H1: trust re-checked after the session check" "trust in the mount was lost.*nothing further"
+want "H1: ... no precondition read and no probe" "$(nprobes)" 0
+want "H1: ... the hook fired" "$HOOK_N" 1
+ALIVE=""
+# the precondition check itself changes it
+flip_pre() { lose; return 0; }
+rm -f "$UNTRUSTED"; world
+CTL_PRE=(flip_pre); STATE_PATHS="$M/scratch" SAFE=safe_flag run expect_errno "H1 CTL_PRE flips trust" pwrite ENOSPC "118:No space left on device" wseq "$M/scratch" wronly 16384 @1
+verdict bad "H1: trust re-checked after the precondition check, before the snapshot" "trust in the mount was lost.*nothing further"
+want "H1: ... no probe" "$(nprobes)" 0
+# between the stat and the hash of ONE snapshot, and inside chk_file
+sn=0; lost_in_snapshot() { sn=$((sn + 1)); if [ "$sn" -ge 4 ]; then SAFE_WHY="descendant mount"; return 1; fi; return 0; }
+rm -f "$UNTRUSTED"; world; sn=0; STATE_PATHS="$M/scratch" SAFE=lost_in_snapshot run expect_errno "H1 loss inside the snapshot" pwrite ENOSPC "118:No space left on device" wseq "$M/scratch" wronly 16384 @4096
+verdict bad "H1: trust re-checked between the two reads of a snapshot" "trust in the mount was lost"
+want "H1: ... no probe" "$(nprobes)" 0
+sn=0; lost_in_chk() { sn=$((sn + 1)); if [ "$sn" -ge 2 ]; then SAFE_WHY="identity changed"; return 1; fi; return 0; }
+SAFE=lost_in_chk; TRUST_LOST=0; sn=0; chk_file "$M/scratch" 16384 "$REF_SHA"; r=$?
+want "H1: chk_file re-checks trust between stat and hash (rc, structural, reason)" "$r/$CTL_STRUCT/${CTL_WHY:0:27}" "1/1/trust in the mount was lost"
+SAFE=safe_flag; rm -f "$UNTRUSTED"; chk_file "$M/scratch" 16384 "$REF_SHA" && t_ok || t_bad "H1: chk_file passes while trusted: $CTL_WHY"
+wd_prep_led0_trusted() { :; }
+SAFE=lost_in_chk; sn=0; TRUST_LOST=0; wd_prep_led0 "$M"; r=$?
+want "H1: wd_prep_led0 re-checks trust after the write (rc 1) and the LED was written once" "$r/$(cat "$M/gpio/led")" "1/0"
+sn=0; wd_prep_scratch "$M" "$T/ref" 16384 "$REF_SHA"; r=$?
+want "H1: wd_prep_scratch re-checks trust between its write and its read" "$r" 1
+SAFE=""
+# lost after the first case: the NEXT case does nothing
+rm -f "$UNTRUSTED"; world
+SAFE=safe_flag; RES=""; HOOK_N=0; TRUST_LOST=0; refuse_scratch "H1 case one" 16384 1 >/dev/null; verdict ok "H1: first case runs while trusted" ""
+lose
 RES=""; refuse_scratch "H1 case two" 16384 1 >/dev/null; verdict bad "H1: the loss is noticed at the next case's start" "trust in the mount was lost"
-want "H1: exactly one probe ran" "$(grep -c '^wseq' "$FK_CALLS")" 1
+want "H1: exactly one probe ran" "$(nprobes)" 1
 want "H1: the hook fired for the late loss" "$HOOK_N" 1
 SAFE=""
 # loss during the probe itself (state phase)
-world; sn=0; lost_during() { sn=$((sn + 1)); if [ "$sn" -ge 3 ]; then SAFE_WHY="descendant mount"; return 1; fi; return 0; }
-SAFE=lost_during run refuse_scratch "H1 loss during the probe" 16384 4096
-verdict bad "H1: loss after the probe skips the state checks and stops the body" "state=SKIPPED.*descendant mount"
+rm -f "$UNTRUSTED"; world; export FK_HOOK_AT=1 FK_HOOK='touch "$UNTRUSTED"'
+SAFE=safe_flag run refuse_scratch "H1 loss during the probe" 16384 4096
+verdict bad "H1: loss after the probe skips the state checks and stops the body" "state=SKIPPED.*no longer ours"
 want "H1: hook fired" "$HOOK_N" 1
 want "H1: abort reason is given" "${HOOK_MSG:0:12}" "trust in the"
+SAFE=""; unset FK_HOOK_AT FK_HOOK; rm -f "$UNTRUSTED"
 
 # ================== H2: evidence
-# POST never taken, then a case with a valid POST, then SAFE false: nothing is inherited
+# POST never taken, then a case with a valid POST, then trust lost: nothing is inherited
 world
-sn=0; lost_during2() { sn=$((sn + 1)); if [ "$sn" -ge 3 ]; then SAFE_WHY="x"; return 1; fi; return 0; }
 echo AAAA > "$T/f"; P=$FK
 set -u
 run refuse_led "H2 first, valid" $'2\n'; verdict ok "H2: a valid case" ""
-sn=0; SAFE=lost_during2 run refuse_scratch "H2 second, unsafe" 16384 4096
+export FK_HOOK_AT=2 FK_HOOK='touch "$UNTRUSTED"'
+SAFE=safe_flag run refuse_scratch "H2 second, unsafe" 16384 4096
 verdict bad "H2: under set -u an unsafe case does not crash the oracle" "state=SKIPPED"
+SAFE=""; unset FK_HOOK_AT FK_HOOK; rm -f "$UNTRUSTED"
 REC=$(ls "$DIAG_DIR"/002-*.txt 2>/dev/null | head -n1)
 [ -n "$REC" ] && t_ok || { t_bad "H2: the unsafe case was not recorded"; REC=/dev/null; }
 grep -q 'state after:  .*<not taken>' "$REC" && t_ok || t_bad "H2: the missing state is shown as '<not taken>'"
@@ -281,14 +333,86 @@ verdict ok "H2: with no usable DIAG_DIR recording is simply off (the script chec
 world; chmod 555 "$DIAG_DIR"
 if [ "$(id -u)" != 0 ]; then
   run refuse_scratch "H2 record dir read-only" 16384 4096
-  verdict bad "H2: a failed record write is inconclusive and stops the body" "INCONCLUSIVE.*record file could not be written"
+  verdict bad "H2: a failed record write is inconclusive and stops the body" "INCONCLUSIVE.*record could not be completed"
   want "H2: hook fired for the record failure" "$HOOK_N" 1
 fi
 chmod 755 "$DIAG_DIR"
+# ---- J1: the records are mandatory in phase wdiag
+DIAG_REQUIRED=1
+world; DIAG_ID=$(stat -c %d:%i "$DIAG_DIR")
+run refuse_scratch "J1 baseline" 16384 4096; verdict ok "J1: a record is written when the directory is intact" ""
+want "J1: the record is complete (end marker)" "$(tail -n 1 "$DIAG_DIR"/001-*.txt)" "end-of-record"
+want "J1: no temporary file is left" "$(find "$DIAG_DIR" -maxdepth 1 -name '.*' ! -name . | wc -l | tr -d ' ')" 0
+mv "$DIAG_DIR" "$T/away"
+run refuse_scratch "J1 directory gone" 16384 4096
+verdict bad "J1: a vanished evidence directory is inconclusive, not 'recording off'" "INCONCLUSIVE.*evidence directory.*gone"
+want "J1: the body is stopped" "$HOOK_N/$EVIDENCE_BROKEN" "1/1"
+mkdir "$DIAG_DIR"
+run refuse_scratch "J1 directory replaced" 16384 4096
+verdict bad "J1: a directory with the same name but another identity is inconclusive" "INCONCLUSIVE.*identity changed"
+rm -rf "$DIAG_DIR"; mv "$T/away" "$DIAG_DIR"
+run refuse_scratch "J1 directory back" 16384 4096; verdict ok "J1: the original directory is accepted again" ""
+ln -s "$DIAG_DIR" "$T/linkdir"; SAVE=$DIAG_DIR; DIAG_DIR=$T/linkdir
+run refuse_scratch "J1 symlink" 16384 4096; verdict bad "J1: a symlink in place of the directory is refused" "INCONCLUSIVE"
+DIAG_DIR=$SAVE
+# diag_verify_all
+world; DIAG_ID=$(stat -c %d:%i "$DIAG_DIR")
+for i in 1 2 3; do run refuse_scratch "J1 rec $i" 16384 4096; done
+diag_verify_all 3 && t_ok || t_bad "J1: three complete records verify: $REC_WHY"
+diag_verify_all 4 && t_bad "J1: a missing record must not verify" || { [[ $REC_WHY == *"entries, 4 records expected"* ]] && t_ok || t_bad "J1: reason: $REC_WHY"; }
+diag_verify_all 2 && t_bad "J1: an extra record must not verify" || t_ok
+f2=$(ls "$DIAG_DIR"/002-*.txt); cp "$f2" "$T/f2.bak"
+head -n -1 "$T/f2.bak" > "$f2"; diag_verify_all 3 && t_bad "J1: a record without its end marker must not verify" || { [[ $REC_WHY == *"no end marker"* ]] && t_ok || t_bad "J1: reason: $REC_WHY"; }
+cp "$T/f2.bak" "$f2"; diag_verify_all 3 && t_ok || t_bad "J1: restored"
+sed -i 's/^evidence:   complete and consistent$/evidence:   INCOMPLETE: x/' "$f2"; diag_verify_all 3 && t_bad "J1: a record with incomplete evidence must not verify" || t_ok
+cp "$T/f2.bak" "$f2"; rm -f "$f2"; diag_verify_all 3 && t_bad "J1: a vanished record must not verify" || t_ok
+cp "$T/f2.bak" "$f2"; : > "$DIAG_DIR/.007.tmp"; diag_verify_all 3 && t_bad "J1: a leftover temporary file must not verify" || t_ok
+rm -f "$DIAG_DIR/.007.tmp"; rm -rf "$DIAG_DIR"; mkdir "$DIAG_DIR"; diag_verify_all 3 && t_bad "J1: a replaced directory must not verify" || t_ok
+DIAG_REQUIRED=0
+# recording that is off by design (no DIAG_DIR) still works for the legacy phases
+world; SAVE=$DIAG_DIR; unset DIAG_DIR; run refuse_scratch "J1 recording off" 16384 4096; verdict ok "J1: with no DIAG_DIR the oracle records nothing and is not inconclusive" ""
+DIAG_DIR=$SAVE; DIAG_ID=""
+# ---- J1: the evidence record itself is validated
+world; export STUB_LOGADD=""; good_log 16384 4072
+export STUB_DIAG=${GOOD_DIAG/step=fstat ret=0/step=fstat ret=1} STUB_OUT=$GOOD_OUT STUB_RC=1
+PROBE=$STUBBIN run refuse_scratch "J1 fstat returning 1" 16384 4096
+verdict bad "J1: fstat cannot return 1" "INCONCLUSIVE.*fstat returned 1"
+export STUB_DIAG=${GOOD_DIAG/step=close ret=0/step=close ret=2} 
+world; good_log 16384 4072; PROBE=$STUBBIN run refuse_scratch "J1 close returning 2" 16384 4096
+verdict bad "J1: close cannot return 2" "INCONCLUSIVE.*close returned 2"
+export STUB_DIAG=$'DIAG v1 step=open ret=3 errno=-\nDIAG v1 step=pwrite ret=-1 errno=ENOSPC off=16384 want=4096\nDIAG v1 step=fstat ret=0 errno=-\nDIAG v1 step=fsync ret=5 errno=-\nDIAG v1 step=close ret=0 errno=-'
+world; good_log 16384 4072; PROBE=$STUBBIN run refuse_scratch "J1 fsync returning 5" 16384 4096 fsync
+verdict bad "J1: fsync cannot return 5" "INCONCLUSIVE.*fsync returned 5"
+# a DIAG file that already exists (the audit's stale sibling) is never inherited
+mktemp() { local d; d=$(command mktemp "$@") || return 1; printf 'DIAG v1 step=open ret=3 errno=-\nSTALE\n' > "$d/diag"; printf '%s\n' "$d"; }
+world; PROBE=$REAL run observe_errno "J1 stale DIAG" write - wseq /dev/null wronly - a
+RUN_DIAG_SEEN=$(grep -c STALE <<<"$RUN_DIAG")
+[[ $MSG == *"evidence=OK"* ]] && [[ $MSG != *"already existed"* ]] && t_ok || t_bad "J1: the case with a stale sibling was judged normally: $MSG"
+unset -f mktemp
+want "J1: a pre-existing DIAG file was removed before the probe ran (no stale line in the record)" "$RUN_DIAG_SEEN" 0
+if [ "$(id -u)" != 0 ]; then
+  mktemp() { local d; d=$(command mktemp "$@") || return 1; : > "$d/diag"; chmod 555 "$d"; printf '%s\n' "$d"; echo "$d" > "$T/lockeddir"; }
+  RUN_RC=0; run_probe 10 wseq /dev/null wronly - a; unset -f mktemp
+  want "J1: a stale DIAG entry that cannot be removed is an error, not an inheritance" "$RUN_RC" "125"
+  chmod 755 "$(cat "$T/lockeddir")"; rm -rf "$(cat "$T/lockeddir")"
+fi
+# the evidence helper alone: a stale-looking line is a malformed or surplus record
+evidence_wseq 0 "RESULT v1 status=ok" $'DIAG v1 step=open ret=3 errno=-\nSTALE' wseq /dev/null wronly - a && t_bad "J1: stale text is not evidence" || t_ok
+# fills: distinct from the initial content and from each other
+printf 'AAAAAAAA' > "$T/small"
+f=$(pick_fill "$T/small" 0 1 ""); want "J1: pick_fill skips a letter equal to the reference" "$f" "B"
+f=$(pick_fill "$T/small" 0 1 "B"); want "J1: pick_fill honours the exclusion list" "$f" "C"
+: > "$T/empty"; pick_fill "$T/empty" 0 1 "" >/dev/null 2>&1 && t_bad "J1: nothing to fill in an empty reference" || t_ok
+sh1=$(overlay_sha "$T/ref" 0 4072 B); sh2=$(overlay_sha "$T/ref" 0 4072 C)
+[ "$sh1" != "$sh2" ] && [ "$sh1" != "$REF_SHA" ] && t_ok || t_bad "J1: overlay hashes must differ from each other and from the reference"
 # the real probe: a DIAG file that cannot be appended
 : > "$T/tgt"
 E9P_PROBE_DIAG=$T/nodir/x "$REAL" wseq "$T/tgt" wronly 0 @5 >/dev/null 2>&1; want "H2: unusable DIAG path: usage-class exit, before any write" "$?/$(wc -c < "$T/tgt" | tr -d ' ')" "2/0"
 E9P_PROBE_DIAG=/dev/full "$REAL" wseq "$T/tgt" wronly 0 @5 >/dev/null 2>&1; want "H2: a DIAG line that fails to be written: exit 4" "$?" 4
+# a DIAG file that already has content is never extended (audit M002-J): nothing attempted
+: > "$T/tgt"; printf 'DIAG v1 step=open ret=3 errno=-\n' > "$T/dg0"
+E9P_PROBE_DIAG=$T/dg0 "$REAL" wseq "$T/tgt" wronly 0 @5 >/dev/null 2>&1; want "J1: pre-existing DIAG content: usage-class exit, target untouched, record untouched" "$?/$(wc -c < "$T/tgt" | tr -d ' ')/$(wc -l < "$T/dg0" | tr -d ' ')" "2/0/1"
+: > "$T/dg0"; E9P_PROBE_DIAG=$T/dg0 "$REAL" wseq "$T/tgt" wronly 0 @5 >/dev/null 2>&1; want "J1: an EMPTY existing DIAG file is fine" "$?" 0
 # the DIAG lines and the file are what really happened
 : > "$T/tgt"; : > "$T/dg"; E9P_PROBE_DIAG=$T/dg "$REAL" wseq "$T/tgt" wronly 100 @10:Z > "$T/o"
 want "H2: real probe, @10:Z at 100" "$(wc -c < "$T/tgt" | tr -d ' ')/$(sed -n 's/.*step=pwrite.*\(off=[0-9]* want=[0-9]*\)/\1/p' "$T/dg")" "110/off=100 want=10"
