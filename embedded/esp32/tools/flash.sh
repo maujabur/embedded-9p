@@ -72,17 +72,31 @@ done
 [ "${kv[before_reset]}" = default_reset ] && [ "${kv[after_reset]}" = hard_reset ] || die "unexpected reset policy"
 [ "${#files[@]}" -eq 3 ] || die "manifest must list exactly 3 images"
 
+# EXACTLY these three address/file pairs, each once, and nothing else. An offset
+# is compared as text, so 0X8000, 0x08000 or 0x8000 with another name are all
+# refused, as are a pair listed twice, an address used for two files, a file at
+# two addresses, a missing pair or a fourth one.
+declare -A seen=()
 args=()
 for f in "${files[@]}"; do
-    set -- $f
-    [ $# -eq 4 ] || die "malformed file entry"
-    off=$1; name=$2; size=$3; sum=$4
-    case "$name" in bootloader.bin|partition-table.bin|app.bin) ;; *) die "unexpected image name" ;; esac
+    [[ "$f" =~ ^(0x0|0x8000|0x10000)\ (bootloader\.bin|partition-table\.bin|app\.bin)\ ([0-9]+)\ ([0-9a-f]{64})$ ]] ||
+        die "malformed or unexpected file entry (only the exact address/file pairs are accepted)"
+    off=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]}; size=${BASH_REMATCH[3]}; sum=${BASH_REMATCH[4]}
+    case "$off $name" in
+        "0x0 bootloader.bin"|"0x8000 partition-table.bin"|"0x10000 app.bin") ;;
+        *) die "image $name does not belong at address $off" ;;
+    esac
+    [ -z "${seen[$off]+x}" ] || die "address $off appears twice"
+    [ -z "${seen[$name]+x}" ] || die "image $name appears twice"
+    seen[$off]=1; seen[$name]=1
     [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] || die "image $name missing or not a regular file"
     [ "$(stat -c %s "$dir/$name")" = "$size" ] || die "size of $name differs from the manifest"
     [ "$(sha256_of "$dir/$name")" = "$sum" ] || die "SHA-256 of $name differs from the manifest"
     args+=("$off" "$dir/$name")
 done
+# Three entries, each an allowed pair, no address and no file twice: that is
+# all three pairs. Canonical order whatever the order of the manifest lines
+args=(0x0 "$dir/bootloader.bin" 0x8000 "$dir/partition-table.bin" 0x10000 "$dir/app.bin")
 echo "manifest and images verified (sdk ${kv[sdk]}, credentials ${kv[credentials]}, commit ${kv[git_commit]:0:12}, dirty ${kv[git_dirty]})"
 
 esptool=${E9P_ESPTOOL:-python -m esptool}

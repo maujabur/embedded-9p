@@ -94,6 +94,40 @@ cp -r "$t/b1/frozen" "$t/c5"; chmod -R u+rwx "$t/c5"; echo "extra=1" >>"$t/c5/ma
 tok5=$(sha256sum "$t/c5/manifest.txt" | cut -d' ' -f1)
 expect_fail "unknown key" "unknown keys" "$here/flash.sh" --manifest "$t/c5/manifest.txt" --authorize "$tok5" --port "$port" --expect-serial "$SERIAL"
 
+
+# ---- the three address/file pairs must be exact and unique (M003-C) -----------
+variant() { # name sed-expr  -> $vm manifest, $vt token, prepared in $t/v-name
+    local d="$t/v-$1"; cp -r "$t/b1/frozen" "$d"; chmod -R u+rwx "$d"
+    sed -i "$2" "$d/manifest.txt"; vm="$d/manifest.txt"; vt=$(sha256sum "$vm" | cut -d' ' -f1)
+}
+vflash() { "$here/flash.sh" --manifest "$vm" --authorize "$vt" --port "$port" --expect-serial "$SERIAL"; }
+approw=$(grep '^file=0x10000 ' "$t/b1/frozen/manifest.txt")
+variant dup "s|^file=0x8000 partition-table.bin.*|$approw|"
+expect_fail "app listed twice (3 lines)" "appears twice" vflash
+variant swap 's|^file=0x8000 partition|file=0x10000 partition|; s|^file=0x10000 app.bin|file=0x8000 app.bin|'
+expect_fail "swapped addresses" "does not belong at address" vflash
+variant upper 's|^file=0x8000 |file=0X8000 |'
+expect_fail "0X8000" "malformed or unexpected file entry" vflash
+variant zero 's|^file=0x8000 |file=0x08000 |'
+expect_fail "0x08000" "malformed or unexpected file entry" vflash
+variant two 's|^file=0x0 bootloader.bin|file=0x0 app.bin|'
+expect_fail "app at two addresses" "does not belong\|appears twice" vflash
+variant extra '$a'"$approw"
+expect_fail "fourth pair" "exactly 3" vflash
+variant missing 's|^file=0x0 bootloader.bin|file=0x0 bootloader.bin|; s|^file=0x8000 partition-table.bin|file=0x0 bootloader.bin|'
+expect_fail "bootloader twice, no partition table" "appears twice" vflash
+variant path 's|^file=0x10000 app.bin|file=0x10000 ../app.bin|'
+expect_fail "path in the name" "malformed or unexpected file entry" vflash
+variant hash 's|^\(file=0x10000 app.bin [0-9]* \)\(.*\)$|\1\U\2|'
+expect_fail "uppercase hash" "malformed or unexpected file entry" vflash
+variant space 's|^file=0x10000 app.bin|file=0x10000  app.bin|'
+expect_fail "double space" "malformed or unexpected file entry" vflash
+# a manifest listing the same three pairs in another ORDER is fine, and the
+# command is canonical (ascending addresses) either way
+variant order '/^file=0x0 /{h;d};/^file=0x10000 /{G}'
+vflash >"$t/out" 2>&1 && ok || bad "reordered manifest refused: $(tail -1 "$t/out")"
+grep -q "0x0 .*bootloader.bin 0x8000 .*partition-table.bin 0x10000 .*app.bin" "$t/out" && ok || bad "command not canonical for a reordered manifest"
+
 # execute with the fake tool: exactly two calls, in order, no rebuild, no erase
 : >"$t/calls"
 expect_ok "execute" "${F[@]}" --execute
@@ -102,7 +136,7 @@ sed -n 1p "$t/calls" | grep -q -- "--chip esp32s3 -p $port -b 460800 --before de
 sed -n 2p "$t/calls" | grep -q -- "verify_flash 0x0 .*bootloader.bin 0x8000 .*partition-table.bin 0x10000 .*app.bin" && ok || bad "verify call"
 ! grep -q "erase" "$t/calls" && ok || bad "erase in execute"
 # the port is held by another process: refused
-( exec 7</dev/full; sleep 3 ) & holder=$!
+( exec 7</dev/full; exec sleep 60 ) & holder=$!   # exec: $! is the holder itself, so kill releases the fd
 sleep 0.5; : >"$t/calls"
 expect_fail "port busy" "holds" "${F[@]}" --execute
 [ ! -s "$t/calls" ] && ok || bad "busy port was still used"
