@@ -24,9 +24,10 @@ CORE_SRC := $(ROOT)/src/e9p_codec.c $(ROOT)/src/e9p_core.c
 HDRS     := $(wildcard ../include/e9p/*.h net/*.h board/*.h tests/*.h)
 
 .PHONY: test size clean
-test: $(BUILD)/test_board $(BUILD)/test_ws2812 $(BUILD)/test_net $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
+test: $(BUILD)/test_board $(BUILD)/test_ws2812 $(BUILD)/test_led_adapter $(BUILD)/test_net $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 	$(BUILD)/test_board
 	$(BUILD)/test_ws2812
+	$(LEDRUN) $(BUILD)/test_led_adapter
 	$(BUILD)/test_net
 	tests/test_smoke.sh $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 
@@ -37,6 +38,18 @@ $(BUILD)/test_board: tests/test_board.c board/e9p_board.c $(CORE_SRC) $(HDRS)
 $(BUILD)/test_ws2812: tests/test_ws2812.c board/e9p_ws2812.c board/e9p_board.c $(CORE_SRC) $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(WARN) -Wno-unused-function $(INC) tests/test_ws2812.c board/e9p_ws2812.c board/e9p_board.c $(CORE_SRC) -o $@
+
+# The real ESP-IDF LED adapter, unchanged, against fake ESP-IDF headers and a
+# fake RMT driver. Under ASan, stack-use-after-return detection is on so a
+# payload pointer into a dead stack frame would be reported.
+LED_SRC := esp32/components/e9p_led/e9p_led.c tests/fake_rmt.c board/e9p_ws2812.c board/e9p_board.c
+LED_INC := -Itests/fake_idf -Iesp32/components/e9p_led/include -Itests
+ifeq ($(SAN),1)
+LEDRUN := ASAN_OPTIONS=detect_stack_use_after_return=1
+endif
+$(BUILD)/test_led_adapter: tests/test_led_adapter.c tests/fake_rmt.h $(LED_SRC) $(wildcard tests/fake_idf/*.h tests/fake_idf/driver/*.h) $(CORE_SRC) $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(WARN) -Wno-unused-function -DE9P_LED_TEST_HOOKS $(INC) $(LED_INC) tests/test_led_adapter.c $(LED_SRC) $(CORE_SRC) -o $@
 
 $(BUILD)/test_net: tests/test_net.c net/e9p_net.c board/e9p_board.c $(CORE_SRC) $(HDRS)
 	@mkdir -p $(BUILD)
@@ -55,9 +68,10 @@ $(BUILD)/synth/e9p_synth_server: $(wildcard ../src/*.c ../src/posix/*.c ../examp
 .PHONY: check-net check-board check-smoke
 check-net: $(BUILD)/test_net
 	$(BUILD)/test_net
-check-board: $(BUILD)/test_board $(BUILD)/test_ws2812
+check-board: $(BUILD)/test_board $(BUILD)/test_ws2812 $(BUILD)/test_led_adapter
 	$(BUILD)/test_board
 	$(BUILD)/test_ws2812
+	$(LEDRUN) $(BUILD)/test_led_adapter
 check-smoke: $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 	tests/test_smoke.sh $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 
