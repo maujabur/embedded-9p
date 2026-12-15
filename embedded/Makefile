@@ -24,14 +24,19 @@ CORE_SRC := $(ROOT)/src/e9p_codec.c $(ROOT)/src/e9p_core.c
 HDRS     := $(wildcard ../include/e9p/*.h net/*.h board/*.h tests/*.h)
 
 .PHONY: test size clean
-test: $(BUILD)/test_board $(BUILD)/test_net $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
+test: $(BUILD)/test_board $(BUILD)/test_ws2812 $(BUILD)/test_net $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 	$(BUILD)/test_board
+	$(BUILD)/test_ws2812
 	$(BUILD)/test_net
 	tests/test_smoke.sh $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 
 $(BUILD)/test_board: tests/test_board.c board/e9p_board.c $(CORE_SRC) $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(WARN) -Wno-unused-function $(INC) tests/test_board.c board/e9p_board.c $(CORE_SRC) -o $@
+
+$(BUILD)/test_ws2812: tests/test_ws2812.c board/e9p_ws2812.c board/e9p_board.c $(CORE_SRC) $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(WARN) -Wno-unused-function $(INC) tests/test_ws2812.c board/e9p_ws2812.c board/e9p_board.c $(CORE_SRC) -o $@
 
 $(BUILD)/test_net: tests/test_net.c net/e9p_net.c board/e9p_board.c $(CORE_SRC) $(HDRS)
 	@mkdir -p $(BUILD)
@@ -50,8 +55,9 @@ $(BUILD)/synth/e9p_synth_server: $(wildcard ../src/*.c ../src/posix/*.c ../examp
 .PHONY: check-net check-board check-smoke
 check-net: $(BUILD)/test_net
 	$(BUILD)/test_net
-check-board: $(BUILD)/test_board
+check-board: $(BUILD)/test_board $(BUILD)/test_ws2812
 	$(BUILD)/test_board
+	$(BUILD)/test_ws2812
 check-smoke: $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 	tests/test_smoke.sh $(BUILD)/host_server $(BUILD)/synth/e9p_synth_server
 
@@ -59,7 +65,8 @@ size:
 	@mkdir -p $(BUILD)
 	$(CC) -Os $(WARN) $(INC) -c net/e9p_net.c -o $(BUILD)/size_net.o
 	$(CC) -Os $(WARN) $(INC) -c board/e9p_board.c -o $(BUILD)/size_board.o
-	size $(BUILD)/size_net.o $(BUILD)/size_board.o
+	$(CC) -Os $(WARN) $(INC) -c board/e9p_ws2812.c -o $(BUILD)/size_ws2812.o
+	size $(BUILD)/size_net.o $(BUILD)/size_board.o $(BUILD)/size_ws2812.o
 
 clean:
 	rm -rf build

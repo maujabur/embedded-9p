@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-enum { N_ROOT, N_VERSION, N_STATUS, N_GPIO, N_LED, N_LED_REQ, N_BUTTON };
+enum { N_ROOT, N_VERSION, N_STATUS, N_GPIO, N_LED, N_LED_REQ, N_LED_APP, N_BUTTON };
 
 #define DIR_RX (E9P_DMDIR | 0555)
 
@@ -14,6 +14,7 @@ static const e9p_node nodes[] = {
     [N_GPIO]    = {"gpio",          DIR_RX, N_ROOT, N_GPIO,    0},
     [N_LED]     = {"led",           0666,   N_GPIO, N_LED,     E9P_NF_CMD},
     [N_LED_REQ] = {"led_requested", 0444,   N_GPIO, N_LED_REQ, 0},
+    [N_LED_APP] = {"led_applied",   0444,   N_GPIO, N_LED_APP, 0},
     [N_BUTTON]  = {"button",        0444,   N_GPIO, N_BUTTON,  0},
 };
 
@@ -99,8 +100,10 @@ size_t e9p_board_status_text(const e9p_board *b, char *out_buf)
     put_dec(&o, uptime_s(b), 8);
     put_s(&o, "s led_req=");
     put_c(&o, state_char(b->req_led));
-    put_s(&o, " led_obs=");
-    put_c(&o, state_char(b->obs_led));
+    put_s(&o, " led_app=");
+    put_c(&o, state_char(b->app_led));
+    put_s(&o, " led_cnf=");
+    put_c(&o, state_char(b->conf_led));
     put_s(&o, " btn=");
     put_c(&o, state_char(b->obs_button));
     put_s(&o, " wr_ok=");
@@ -142,11 +145,14 @@ static int32_t p_read(void *ctx, const e9p_node *n, uint64_t off, uint8_t *buf,
         size_t len = e9p_board_status_text(b, tmp);
         return slice(tmp, len, off, buf, count);
     }
-    case N_LED:
-        two[0] = state_char(b->obs_led);
+    case N_LED: /* CONFIRMED, never the command or the application */
+        two[0] = state_char(b->conf_led);
         return slice(two, 2, off, buf, count);
     case N_LED_REQ:
         two[0] = state_char(b->req_led);
+        return slice(two, 2, off, buf, count);
+    case N_LED_APP:
+        two[0] = state_char(b->app_led);
         return slice(two, 2, off, buf, count);
     case N_BUTTON:
         two[0] = state_char(b->obs_button);
@@ -184,6 +190,7 @@ static uint64_t p_length(void *ctx, const e9p_node *n)
     case N_STATUS: return E9P_BOARD_STATUS_LEN;
     case N_LED:
     case N_LED_REQ:
+    case N_LED_APP:
     case N_BUTTON: return 2;
     default: return 0;
     }
@@ -209,7 +216,8 @@ int e9p_board_init(e9p_board *b, const e9p_board_port *port,
     b->port = *port;
     b->t0_ms = port->now_ms(port->ctx);
     b->req_led = -1;
-    b->obs_led = -1;
+    b->app_led = -1;
+    b->conf_led = -1;
     b->obs_button = -1;
 
     o.p = b->version_text;
@@ -235,15 +243,33 @@ int e9p_board_init(e9p_board *b, const e9p_board_port *port,
 
 void e9p_board_poll(e9p_board *b)
 {
-    if (b->apply_pending && b->port.apply_led) {
-        b->apply_pending = 0;
-        if (b->port.apply_led(b->port.ctx, b->req_led == 1) != 0)
-            b->apply_refused++;
-    } else {
-        b->apply_pending = 0; /* no output to drive: request stays unobserved */
+    int applied_now = 0;
+    if (b->apply_pending) {
+        if (!b->port.apply_led) {
+            b->apply_pending = 0; /* no output: the request stays unapplied */
+        } else {
+            int rc = b->port.apply_led(b->port.ctx, b->req_led == 1);
+            if (rc == E9P_BOARD_APPLY_OK) {
+                b->apply_pending = 0;
+                b->app_led = b->req_led;
+                applied_now = 1;
+            } else if (rc == E9P_BOARD_APPLY_RETRY) {
+                b->apply_retries++; /* stays pending; not an error */
+            } else {
+                b->apply_pending = 0; /* not retried silently */
+                b->apply_refused++;
+                if (rc == E9P_BOARD_APPLY_FAILED)
+                    b->app_led = -1; /* the output may be in any state */
+            }
+        }
     }
-    b->obs_led = (int8_t)(b->port.observe_led
-                              ? b->port.observe_led(b->port.ctx) : -1);
+    /* Confirmation comes from an independent path and is never read in the
+     * poll that applied a command (a stale value must not pass for it). */
+    if (applied_now)
+        b->conf_led = -1;
+    else
+        b->conf_led = (int8_t)(b->port.confirm_led
+                                   ? b->port.confirm_led(b->port.ctx) : -1);
     b->obs_button = (int8_t)(b->port.observe_button
                                  ? b->port.observe_button(b->port.ctx) : -1);
 }
@@ -253,16 +279,23 @@ void e9p_board_poll(e9p_board *b)
 static int sim_apply(void *ctx, int on)
 {
     e9p_board_sim *s = ctx;
+    if (s->retry_n > 0) {
+        s->retry_n--;
+        return E9P_BOARD_APPLY_RETRY;
+    }
     if (s->refuse_led)
-        return -1;
+        return E9P_BOARD_APPLY_REFUSED;
+    if (s->fail_led)
+        return E9P_BOARD_APPLY_FAILED;
     if (!s->stuck_led)
         s->led = on ? 1 : 0;
-    return 0;
+    return E9P_BOARD_APPLY_OK;
 }
 
-static int sim_obs_led(void *ctx)
+static int sim_confirm(void *ctx)
 {
-    return ((e9p_board_sim *)ctx)->led;
+    e9p_board_sim *s = ctx;
+    return s->sensor ? s->led : -1;
 }
 
 static int sim_obs_button(void *ctx)
@@ -281,7 +314,7 @@ e9p_board_port e9p_board_sim_port(e9p_board_sim *sim)
     e9p_board_port p;
     p.ctx = sim;
     p.apply_led = sim_apply;
-    p.observe_led = sim_obs_led;
+    p.confirm_led = sim_confirm;
     p.observe_button = sim_obs_button;
     p.now_ms = sim_now;
     return p;

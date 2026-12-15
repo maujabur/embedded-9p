@@ -132,13 +132,14 @@ expect "Rwalk gpio/led" 111 20 && chk "Rwalk gpio/led nwqid" "$(rd16 "$R" 7)" 2
 open_ro 3 21; check_state "gpio/led" 3 22; clunk 3 26
 if [ "$profile" = board ]; then
     walk 1 4 30 gpio led_requested; expect "Rwalk gpio/led_requested" 111 30; open_ro 4 31; check_state "gpio/led_requested" 4 32; clunk 4 36
+    walk 1 7 70 gpio led_applied; expect "Rwalk gpio/led_applied" 111 70; open_ro 7 71; check_state "gpio/led_applied" 7 72; clunk 7 76
     walk 1 5 40 gpio button; expect "Rwalk gpio/button" 111 40; open_ro 5 41; check_state "gpio/button" 5 42; clunk 5 46
 fi
 walk 1 6 50 status; expect "Rwalk status" 111 50; open_ro 6 51; read_all 6 52
 stat_len 6 54; chk "status stat length equals the bytes read" "$SLEN" "$COUNT"
 if [ "$profile" = board ]; then
-    chk "status length" "$COUNT" 80
-    [[ "$DATA" =~ ^up=[0-9]{8}s\ led_req=[01?]\ led_obs=[01?]\ btn=[01?]\ wr_ok=[0-9]{6}\ wr_bad=[0-9]{6}\ ap_rej=[0-9]{6}$'\n'$ ]] && pass || fail "status format: '$(printf '%s' "$DATA" | tr -c '[:print:]' '?')'"
+    chk "status length" "$COUNT" 90
+    [[ "$DATA" =~ ^up=[0-9]{8}s\ led_req=[01?]\ led_app=[01?]\ led_cnf=[01?]\ btn=[01?]\ wr_ok=[0-9]{6}\ wr_bad=[0-9]{6}\ ap_rej=[0-9]{6}$'\n'$ ]] && pass || fail "status format: '$(printf '%s' "$DATA" | tr -c '[:print:]' '?')'"
 fi
 clunk 6 56
 
@@ -148,7 +149,7 @@ if [ -n "${R:-}" ]; then
     # 9P2000: walking a first element that does not exist is an Rerror
     chk "unknown name reply type" "$(rtype)" 107; chk "unknown name tag" "$(rtag)" 60
 else fail "unknown name: no reply"; fi
-request 116 61 "$(le32 7)$(le64 0)$(le32 10)"          # fid 7 was never made
+request 116 61 "$(le32 7)$(le64 0)$(le32 10)"          # fid 7 is not in use (never made, or already clunked)
 chk "read of an unknown fid is Rerror" "$(rtype)" 107
 walk 1 8 62 version
 request 116 63 "$(le32 8)$(le64 0)$(le32 10)"          # fid 8 is not open
