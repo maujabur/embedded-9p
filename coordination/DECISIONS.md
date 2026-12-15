@@ -28,3 +28,6 @@ M002-D-R closes R3/R4, leaves R1/R2 test harness blockers. Allow build-only ESP-
 
 ### D007 authorization
 00i expressly authorized server, SHA 65fa7619a1a0762ae2026511ecf674bb5c1cee83, runs A–F and all ten documented privileged operation categories within D007. Preserve evidence and verify cleanup. No additional hardware, installation or network authorization.
+
+## D008 — Experimental embedded identification release
+005 accepts M003-B independent audit 193c5a2432aef0cc7a4e4ccbd0e5b815e6006e57 for experimental progression, not definitive acceptance. Duplicate manifest offsets require explicit mapping verification before any flash release. 00i expressly authorizes serial opening, ROM identification without stub and necessary resets on server for serial 68:EE:8F:DA:A8:58. No writing or erasure. Flash authorization remains separate.
