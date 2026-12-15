@@ -1,0 +1,89 @@
+menu "Embedded 9P onboard LED (WS2812 via RMT)"
+
+    config E9P_LED_ENABLE
+        bool "Drive the onboard WS2812 LED"
+        default y
+        help
+            On: a 9P write to gpio/led is applied to the LED through the RMT
+            peripheral, lazily, at the first request (the pin is not touched at
+            boot). Off: the board uses the simulation port, whose "applied"
+            state is simulated.
+
+            "applied" means the transmission completed. It is never optical
+            confirmation: a WS2812 has no read-back, so gpio/led stays unknown
+            ('?') on this port.
+
+    config E9P_LED_GPIO
+        int "LED data GPIO"
+        depends on E9P_LED_ENABLE
+        range 0 48
+        default 21
+        help
+            Reference: Waveshare ESP32-S3-Zero, WS2812 on GPIO21, board
+            identified by 00i. Unverified on the unit until the first physical
+            run. Pins that are not safe for this use (strapping, USB, UART0,
+            flash and PSRAM, nonexistent) are refused at run time, not driven.
+
+    choice E9P_LED_ORDER
+        prompt "Colour byte order on the wire"
+        depends on E9P_LED_ENABLE
+        default E9P_LED_ORDER_GRB
+        config E9P_LED_ORDER_GRB
+            bool "GRB (WS2812B)"
+        config E9P_LED_ORDER_RGB
+            bool "RGB"
+        config E9P_LED_ORDER_RBG
+            bool "RBG"
+        config E9P_LED_ORDER_GBR
+            bool "GBR"
+        config E9P_LED_ORDER_BRG
+            bool "BRG"
+        config E9P_LED_ORDER_BGR
+            bool "BGR"
+    endchoice
+
+    config E9P_LED_ON_R
+        int "Colour of logical ON: red (before the brightness cap)"
+        depends on E9P_LED_ENABLE
+        range 0 255
+        default 255
+
+    config E9P_LED_ON_G
+        int "Colour of logical ON: green (before the brightness cap)"
+        depends on E9P_LED_ENABLE
+        range 0 255
+        default 255
+
+    config E9P_LED_ON_B
+        int "Colour of logical ON: blue (before the brightness cap)"
+        depends on E9P_LED_ENABLE
+        range 0 255
+        default 255
+
+    config E9P_LED_BRIGHTNESS_CAP
+        int "Highest value any colour channel may take (0..255)"
+        depends on E9P_LED_ENABLE
+        range 0 255
+        default 16
+        help
+            A hard ceiling applied in the portable code. 0 refuses every "on".
+            Keep it low: the LED is bright and the first run is watched by eye.
+
+    config E9P_LED_MIN_INTERVAL_MS
+        int "Minimum time between frames (ms)"
+        depends on E9P_LED_ENABLE
+        range 1 1000
+        default 20
+        help
+            Also guarantees the WS2812 reset (low) time between frames.
+
+    config E9P_LED_TX_TIMEOUT_MS
+        int "Bound on one transmission (ms)"
+        depends on E9P_LED_ENABLE
+        range 1 200
+        default 20
+        help
+            One frame takes about 40 us. This only bounds a stuck peripheral:
+            a timeout is a failed application, never a hang.
+
+endmenu

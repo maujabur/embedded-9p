@@ -10,6 +10,7 @@ idf_component_register(
         "${E9P_ROOT}/src/e9p_core.c"
         "${E9P_ROOT}/embedded/net/e9p_net.c"
         "${E9P_ROOT}/embedded/board/e9p_board.c"
+        "${E9P_ROOT}/embedded/board/e9p_ws2812.c"
     INCLUDE_DIRS
         "${E9P_ROOT}/include"
         "${E9P_ROOT}/embedded"

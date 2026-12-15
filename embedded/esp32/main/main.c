@@ -3,8 +3,13 @@
  * First embedded 9P image (M003-A): Wi-Fi station + the logical board
  * provider served over plain 9P2000/TCP.
  *
- * - Logical LED and button only. Nothing here drives or reads a GPIO: the
- *   board port is the simulation from board/e9p_board.c (pinout unverified).
+ * - Logical LED and button. The LED is the onboard WS2812 driven through RMT
+ *   (components/e9p_led; pin, order, colour and brightness cap are Kconfig),
+ *   only when CONFIG_E9P_LED_ENABLE is set and only at the first request. The
+ *   pin is the Waveshare reference, unverified on this unit. A completed
+ *   transmission is "applied"; the LED has no read-back, so `led` stays '?'.
+ *   With the LED disabled, the board port is the simulation. No input pin is
+ *   read: the button is unknown ('?').
  * - Wi-Fi credentials come from the untracked sdkconfig.local and are never
  *   logged. With no credentials the firmware starts nothing and says so.
  * - Trusted, isolated network only: no authentication, no encryption.
@@ -13,6 +18,7 @@
 
 #include "board/e9p_board.h"
 #include "e9p_esp.h"
+#include "e9p_led.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -63,9 +69,14 @@ static void start_server(void)
     strncpy(sdk + n, idf, sizeof sdk - n - 1);
     sdk[sizeof sdk - 1] = '\0';
 
-    memset(&g_sim, 0, sizeof g_sim);
-    g_sim.now_ms = clock_ms;
-    port = e9p_board_sim_port(&g_sim);
+    if (e9p_led_port(&port) == ESP_OK) {
+        ESP_LOGI(TAG, "LED port: onboard WS2812 via RMT");
+    } else {
+        ESP_LOGW(TAG, "LED port: SIMULATION (no output is driven)");
+        memset(&g_sim, 0, sizeof g_sim);
+        g_sim.now_ms = clock_ms;
+        port = e9p_board_sim_port(&g_sim);
+    }
     info.fw_version = E9P_FW_VERSION;
     info.sdk_version = sdk;
     info.msize = CONFIG_E9P_MSIZE_MAX;
