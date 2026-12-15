@@ -1,0 +1,13 @@
+# mutant: promoted connection starts its setup window from a stale clock (R3)
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -151,7 +151,7 @@
+ static void conn_start(e9p_net *s, int fd, const e9p_net_peer *peer)
+ {
+     e9p_net_conn *c = &s->conn;
+-    uint64_t now = now_ms(s);
++    uint64_t now = s->conn.t_last_io;
+     c->fd = fd;
+     c->rx_have = 0;
+     c->rx_need = 4;

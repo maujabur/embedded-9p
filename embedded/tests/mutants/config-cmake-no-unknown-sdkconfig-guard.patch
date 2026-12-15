@@ -1,0 +1,13 @@
+# mutant: CMake accepts an sdkconfig of unknown origin
+# test: config
+--- a/embedded/esp32/CMakeLists.txt
++++ b/embedded/esp32/CMakeLists.txt
+@@ -51,7 +51,7 @@
+             "and a NEW sdkconfig: tools/build.sh does this.")
+     endif()
+ elseif(EXISTS "${_e9p_sc}")
+-    message(FATAL_ERROR "An sdkconfig already exists for a build directory with no input "
++    message(WARNING "An sdkconfig already exists for a build directory with no input "
+         "record, so its values, possibly credentials, are of unknown origin. Use a NEW "
+         "build directory and a NEW sdkconfig: tools/build.sh does this.")
+ else()

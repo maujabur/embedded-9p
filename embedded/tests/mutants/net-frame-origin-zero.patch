@@ -1,0 +1,13 @@
+# mutant: frame in progress detected by t_frame_start != 0 (breaks with a clock origin of 0)
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -339,7 +339,7 @@
+         return DL_SETUP;
+     /* rx_have, not t_frame_start, says a frame is in progress: a clock that
+      * starts at zero would make a start time of 0 look like "no frame". */
+-    if (s->cfg.frame_timeout_ms && c->rx_have > 0 &&
++    if (s->cfg.frame_timeout_ms && c->t_frame_start &&
+         span_ms(now, c->t_frame_start) >= s->cfg.frame_timeout_ms)
+         return DL_FRAME;
+     if (s->cfg.send_timeout_ms && c->tx_off < c->tx_len &&

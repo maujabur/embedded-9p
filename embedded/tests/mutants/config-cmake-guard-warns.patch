@@ -1,0 +1,13 @@
+# mutant: CMake guard only warns when inputs changed
+# test: config
+--- a/embedded/esp32/CMakeLists.txt
++++ b/embedded/esp32/CMakeLists.txt
+@@ -45,7 +45,7 @@
+     file(READ "${_e9p_marker}" _e9p_old)
+     string(STRIP "${_e9p_old}" _e9p_old)
+     if(NOT _e9p_old STREQUAL _e9p_fp)
+-        message(FATAL_ERROR "The configuration inputs (sdkconfig.defaults, overlays or "
++        message(WARNING "The configuration inputs (sdkconfig.defaults, overlays or "
+             "sdkconfig.local) changed since this build directory was configured, and "
+             "an existing sdkconfig would keep the old values. Use a NEW build directory "
+             "and a NEW sdkconfig: tools/build.sh does this.")

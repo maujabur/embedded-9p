@@ -1,0 +1,15 @@
+# mutant: build.sh reuses the newest directory instead of making a new one
+# test: config
+--- a/embedded/esp32/tools/build.sh
++++ b/embedded/esp32/tools/build.sh
+@@ -54,8 +54,8 @@
+ mkdir -p -m 700 "$root"
+ chmod 700 "$root"
+ stamp=$(date -u +%Y%m%dT%H%M%SZ)
+-bdir="$root/$ver-$stamp-$$-$RANDOM"
+-mkdir -m 700 "$bdir" || die "build directory already exists: $bdir"   # never reuse
++bdir="$root/fixed"
++mkdir -p -m 700 "$bdir"
+ chmod 700 "$bdir"
+ 
+ defaults="sdkconfig.defaults"

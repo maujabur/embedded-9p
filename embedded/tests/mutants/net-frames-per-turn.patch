@@ -1,0 +1,13 @@
+# mutant: frames per step unbounded
+# test: net
+--- a/embedded/net/e9p_net.h
++++ b/embedded/net/e9p_net.h
+@@ -43,7 +43,7 @@
+ /* Hard bounds of this engine (the target profile: 1 active, 1 waiting). */
+ #define E9P_NET_MAX_WAITING 1u
+ #define E9P_NET_ACCEPTS_PER_TURN 4  /* accept() calls per step               */
+-#define E9P_NET_FRAMES_PER_TURN 16  /* frames served per step                */
++#define E9P_NET_FRAMES_PER_TURN 100000  /* frames served per step                */
+ #define E9P_NET_TICK_MS 100u        /* longest sleep while a timer is armed  */
+ #define E9P_NET_ACCEPT_PAUSE_MS 100u /* listener rest after a failing accept */
+ 

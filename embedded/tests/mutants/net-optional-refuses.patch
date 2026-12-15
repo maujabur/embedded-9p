@@ -1,0 +1,13 @@
+# mutant: a required socket option failure does not refuse the connection
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -102,7 +102,7 @@
+     r.keepintvl_s = get_opt(s, &r, fd, E9P_NET_OPT_KEEPINTVL);
+     r.keepcnt = get_opt(s, &r, fd, E9P_NET_OPT_KEEPCNT);
+     r.degraded = r.required_failed > 0;
+-    r.refused = r.required_failed > 0 && !s->cfg.allow_degraded_sockopts;
++    r.refused = 0;
+     s->last_opts = r;
+     s->have_opts = 1;
+     nlog(s, "sockopts nodelay=%d keepalive=%d idle=%d intvl=%d cnt=%d "

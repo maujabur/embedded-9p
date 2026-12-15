@@ -1,0 +1,12 @@
+# mutant: a reply uses the wrong tag (engine-level: a frame is answered with tag 0)
+# test: smoke
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -467,6 +467,7 @@
+             e9p_result r = e9p_session_handle(s->mem.sess, s->mem.rx,
+                                               c->rx_need, s->mem.tx,
+                                               s->cfg.msize_max, &tx_len);
++            if (r == E9P_DONE && s->mem.tx[4] == E9P_RWALK) s->mem.tx[5] ^= 1;
+             c->rx_have = 0;
+             c->rx_need = 4;
+             c->t_frame_start = 0;

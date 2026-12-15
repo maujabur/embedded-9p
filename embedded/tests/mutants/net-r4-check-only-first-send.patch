@@ -1,0 +1,13 @@
+# mutant: deadlines judged only before the first send of a reply, not after partial progress or EINTR
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -276,7 +276,7 @@
+     while (c->tx_off < c->tx_len) {
+         int native = 0, d;
+         long n;
+-        d = deadline_hit(s, now_ms(s));
++        d = c->tx_off == 0 ? deadline_hit(s, now_ms(s)) : DL_NONE;
+         if (d != DL_NONE) {
+             deadline_count(s, d);
+             c->close_why = deadline_name(d);

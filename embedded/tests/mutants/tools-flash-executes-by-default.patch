@@ -1,0 +1,13 @@
+# mutant: flash.sh executes without --execute
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -110,7 +110,7 @@
+ case "${port##*/}" in *"$serial"*) ;; *) die "the port name does not contain the expected serial" ;; esac
+ 
+ printf 'commands (not run unless --execute):\n  %s\n  %s\n' "${cmd_write[*]}" "${cmd_verify[*]}"
+-if [ "$execute" -ne 1 ]; then
++if [ "$execute" -ne 7 ]; then
+     echo "dry run: nothing was touched, the port was not opened"
+     exit 0
+ fi

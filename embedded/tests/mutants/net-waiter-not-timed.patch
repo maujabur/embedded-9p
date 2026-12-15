@@ -1,0 +1,13 @@
+# mutant: a waiting connection does not arm the timer (no probe, no grace)
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -594,7 +594,7 @@
+     out->conn_want_write = c->fd >= 0 && c->tx_off < c->tx_len;
+     out->waiter_present = s->waiter.fd >= 0;
+     out->listener_paused = s->accept_paused;
+-    out->timer_armed = s->accept_paused || s->waiter.fd >= 0 ||
++    out->timer_armed = s->accept_paused ||
+                        (c->fd >= 0 && (c->rx_have > 0 ||
+                                        c->tx_off < c->tx_len ||
+                                        c->setup_armed));

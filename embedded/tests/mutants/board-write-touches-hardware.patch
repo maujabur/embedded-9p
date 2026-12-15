@@ -1,0 +1,12 @@
+# mutant: a 9P write applies the output immediately
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -172,6 +172,7 @@
+     }
+     b->req_led = (int8_t)(buf[0] == '1');
+     b->apply_pending = 1;
++    if (b->port.apply_led) b->port.apply_led(b->port.ctx, buf[0] == '1');
+     b->writes_ok++;
+     return (int32_t)count;
+ }

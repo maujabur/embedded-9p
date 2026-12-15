@@ -1,0 +1,13 @@
+# mutant: build.sh prints the SSID
+# test: config
+--- a/embedded/esp32/tools/build.sh
++++ b/embedded/esp32/tools/build.sh
+@@ -65,7 +65,7 @@
+ run_idf() { idf.py -B "$bdir" -DSDKCONFIG="$bdir/sdkconfig" -DSDKCONFIG_DEFAULTS="$defaults" \
+                    -DE9P_LOCAL_CONFIG="$local_cfg" -DIDF_TARGET=esp32s3 "$@"; }
+ 
+-echo "build dir: $bdir (new, mode 700); credentials in inputs: $have_creds"
++echo "build dir: $bdir (new, mode 700); credentials in inputs: $have_creds $want_ssid"
+ run_idf reconfigure >"$bdir/configure.log" 2>&1 || { tail -20 "$bdir/configure.log" | sed 's/^/  | /' >&2; die "configure failed (log: $bdir/configure.log)"; }
+ 
+ verify_effective() { # label

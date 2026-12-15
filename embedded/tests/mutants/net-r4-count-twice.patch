@@ -1,0 +1,12 @@
+# mutant: a deadline closure on the send path is counted twice
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -278,6 +278,7 @@
+         long n;
+         d = deadline_hit(s, now_ms(s));
+         if (d != DL_NONE) {
++            deadline_count(s, d);
+             deadline_count(s, d);
+             c->close_why = deadline_name(d);
+             return -1;

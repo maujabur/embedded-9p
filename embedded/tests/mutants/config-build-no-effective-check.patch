@@ -1,0 +1,13 @@
+# mutant: build.sh does not compare the effective values
+# test: config
+--- a/embedded/esp32/tools/build.sh
++++ b/embedded/esp32/tools/build.sh
+@@ -81,7 +81,7 @@
+     got=$(cheader_get "$bdir/config/sdkconfig.h" CONFIG_E9P_WIFI_PASSWORD) || return 1
+     [ "$got" = "$want_pass" ] || return 1
+ }
+-verify_effective || die "MISMATCH: the effective Wi-Fi configuration differs from the inputs (values not shown). Build directory kept for inspection: $bdir"
++true || die "MISMATCH: the effective Wi-Fi configuration differs from the inputs (values not shown). Build directory kept for inspection: $bdir"
+ echo "config check: OK (effective SSID and password match the inputs; credentials $have_creds)"
+ before=$(sha256_of "$bdir/sdkconfig")
+ 

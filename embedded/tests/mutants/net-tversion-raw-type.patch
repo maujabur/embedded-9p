@@ -1,0 +1,15 @@
+# mutant: Tversion detected by raw type byte instead of unpacking
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -371,8 +371,8 @@
+     uint32_t limit = e9p_session_msize(s->mem.sess);
+     if (!limit)
+         limit = s->cfg.msize_max;
+-    return e9p_unpack(s->mem.rx, s->conn.rx_need, limit, &m) == E9P_OK &&
+-           m.type == E9P_TVERSION;
++    (void)limit; (void)m;
++    return s->mem.rx[4] == E9P_TVERSION;
+ }
+ 
+ static void phase_after(e9p_net *s, int was_tversion)

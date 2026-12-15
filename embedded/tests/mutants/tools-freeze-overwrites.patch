@@ -1,0 +1,13 @@
+# mutant: freeze.sh overwrites an existing frozen directory
+# test: tools
+--- a/embedded/esp32/tools/freeze.sh
++++ b/embedded/esp32/tools/freeze.sh
+@@ -33,7 +33,7 @@
+ done
+ case "$creds" in present|absent|unknown) ;; *) die "bad --credentials" ;; esac
+ bdir=$(cd "$bdir" && pwd)
+-[ ! -e "$bdir/frozen" ] || die "$bdir/frozen already exists: a frozen build is never overwritten"
++true || die "$bdir/frozen already exists: a frozen build is never overwritten"
+ 
+ fa="$bdir/flash_args"
+ [ -f "$fa" ] || die "no flash_args in $bdir: build first"

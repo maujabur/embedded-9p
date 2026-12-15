@@ -1,0 +1,12 @@
+# mutant: session not reset on close (fids leak)
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -138,7 +138,6 @@
+     nlog(s, "close  " PEER_FMT " (%s), fids open %u, peak %u",
+          PEER_ARGS(c->peer), why,
+          (unsigned)e9p_session_fids_in_use(s->mem.sess), peak);
+-    e9p_session_reset(s->mem.sess); /* provider clunk runs for every open fid */
+     s->cfg.ops.close(s->cfg.ops.user, c->fd);
+     c->fd = -1;
+     s->st.closed++;

@@ -1,0 +1,13 @@
+# mutant: flash.sh does not check the expected serial
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -107,7 +107,7 @@
+ # ---- the port: stable name, expected serial, character device, exclusive ----
+ byid=${E9P_BY_ID_DIR:-/dev/serial/by-id}
+ case "$port" in "$byid"/*) ;; *) die "the port must be a $byid/ name, not a /dev/ttyACM* number" ;; esac
+-case "${port##*/}" in *"$serial"*) ;; *) die "the port name does not contain the expected serial" ;; esac
++case "${port##*/}" in *) ;; *) die "the port name does not contain the expected serial" ;; esac
+ 
+ printf 'commands (not run unless --execute):\n  %s\n  %s\n' "${cmd_write[*]}" "${cmd_verify[*]}"
+ if [ "$execute" -ne 1 ]; then

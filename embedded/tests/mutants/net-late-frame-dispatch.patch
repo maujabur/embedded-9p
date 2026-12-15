@@ -1,0 +1,13 @@
+# mutant: no deadline check between the last byte and dispatch
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -453,7 +453,7 @@
+          * clock BEFORE dispatch: a frame that completes after its deadline
+          * must have no effect. */
+         now = now_ms(s);
+-        d = deadline_hit(s, now);
++        d = DL_NONE;
+         if (d != DL_NONE && d != DL_SEND) {
+             deadline_count(s, d);
+             c->close_why = deadline_name(d);

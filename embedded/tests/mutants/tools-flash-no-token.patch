@@ -1,0 +1,13 @@
+# mutant: flash.sh does not require the authorization token to match
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -48,7 +48,7 @@
+ [ ! -L "$manifest" ] || die "the manifest is a symlink"
+ dir=$(cd "$(dirname "$manifest")" && pwd)
+ 
+-[ "$(sha256_of "$manifest")" = "$token" ] || die "the manifest SHA-256 does not match the authorization token"
++true || die "the manifest SHA-256 does not match the authorization token"
+ 
+ declare -A kv=()
+ files=()

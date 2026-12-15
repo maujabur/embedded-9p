@@ -1,0 +1,13 @@
+# mutant: send progress not dated when bytes are sent
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -286,7 +286,7 @@
+                             c->tx_len - c->tx_off, &native);
+         if (n > 0) {
+             /* progress is dated when it happens, not before a callback */
+-            c->t_tx_progress = c->t_last_io = now_ms(s);
++            c->t_last_io = now_ms(s);
+             c->tx_off += (size_t)n;
+             s->st.bytes_queued += (uint64_t)n;
+             intr = 0;

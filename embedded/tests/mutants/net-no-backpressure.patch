@@ -1,0 +1,13 @@
+# mutant: keeps reading while a reply is pending
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -568,7 +568,7 @@
+         do_accept(s);
+ 
+     if (c->fd >= 0) {
+-        if (c->tx_off < c->tx_len) {
++        if (c->tx_off < c->tx_len && 0) {
+             /* A reply is queued: conn_flush judges every deadline with a
+              * fresh clock before each send (R4). */
+             int f;

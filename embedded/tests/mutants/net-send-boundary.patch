@@ -1,0 +1,13 @@
+# mutant: send deadline uses > instead of >=
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -343,7 +343,7 @@
+         span_ms(now, c->t_frame_start) >= s->cfg.frame_timeout_ms)
+         return DL_FRAME;
+     if (s->cfg.send_timeout_ms && c->tx_off < c->tx_len &&
+-        span_ms(now, c->t_tx_progress) >= s->cfg.send_timeout_ms)
++        span_ms(now, c->t_tx_progress) > s->cfg.send_timeout_ms)
+         return DL_SEND;
+     return DL_NONE;
+ }

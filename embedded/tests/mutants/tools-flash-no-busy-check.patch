@@ -1,0 +1,13 @@
+# mutant: flash.sh ignores another process holding the port
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -123,7 +123,7 @@
+     [ "${fd#/proc/$$/}" = "$fd" ] || continue
+     [ "$(readlink "$fd" 2>/dev/null || true)" = "$dev" ] && { busy=1; break; }
+ done
+-[ "$busy" -eq 0 ] || die "another process holds $dev open"
++true || die "another process holds $dev open"
+ 
+ echo "EXECUTING: this resets the board and writes flash"
+ "${cmd_write[@]}"

@@ -1,0 +1,13 @@
+# mutant: the engine reads the waiting connection (would consume its data)
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -534,7 +534,7 @@
+ /* Drop a waiting connection whose peer already closed. */
+ static void waiter_probe(e9p_net *s)
+ {
+-    if (s->waiter.fd >= 0 &&
++    if (s->waiter.fd >= 0 && (s->cfg.ops.recv(s->cfg.ops.user, s->waiter.fd, s->mem.rx, 1, &(int){0}), 1) &&
+         !s->cfg.ops.peer_alive(s->cfg.ops.user, s->waiter.fd))
+         waiter_drop(s, "peer left while waiting", 0);
+ }

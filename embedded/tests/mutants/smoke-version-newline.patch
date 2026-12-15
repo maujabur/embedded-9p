@@ -1,0 +1,12 @@
+# mutant: version text loses its final newline
+# test: smoke
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -223,7 +223,6 @@
+     put_free_dec(&o, info->max_fids);
+     put_s(&o, "\nsdk=");
+     put_clean(&o, info->sdk_version);
+-    put_c(&o, '\n');
+     if (o.len > sizeof b->version_text) {
+         /* Too long: keep a valid, newline-terminated prefix. */
+         o.len = sizeof b->version_text;

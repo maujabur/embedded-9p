@@ -1,0 +1,13 @@
+# mutant: freeze.sh accepts any number of images
+# test: tools
+--- a/embedded/esp32/tools/freeze.sh
++++ b/embedded/esp32/tools/freeze.sh
+@@ -60,7 +60,7 @@
+     [[ "$off" =~ ^0x[0-9a-fA-F]+$ ]] || die "bad offset '$off'"
+     src[$off]=$path
+ done < <(tail -n +2 "$fa")
+-[ "${#src[@]}" -eq 3 ] || die "expected exactly 3 flash files (bootloader, partition table, app), found ${#src[@]}"
++[ "${#src[@]}" -ge 1 ] || die "expected exactly 3 flash files (bootloader, partition table, app), found ${#src[@]}"
+ [ "${src[0x0]:-}" = bootloader/bootloader.bin ] || die "unexpected image at 0x0"
+ [ "${src[0x8000]:-}" = partition_table/partition-table.bin ] || die "unexpected image at 0x8000"
+ [ "${src[0x10000]:-}" = e9p_esp32.bin ] || die "unexpected image at 0x10000"

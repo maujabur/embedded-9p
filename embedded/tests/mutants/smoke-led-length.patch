@@ -1,0 +1,12 @@
+# mutant: led stat length 0 while reads return 2 bytes
+# test: smoke
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -182,7 +182,6 @@
+     switch (n->app_id) {
+     case N_VERSION: return b->version_len;
+     case N_STATUS: return E9P_BOARD_STATUS_LEN;
+-    case N_LED:
+     case N_LED_REQ:
+     case N_BUTTON: return 2;
+     default: return 0;

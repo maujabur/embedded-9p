@@ -1,0 +1,18 @@
+# mutant: no deadline judgement before each send (R4, the 19-byte case)
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -276,12 +276,7 @@
+     while (c->tx_off < c->tx_len) {
+         int native = 0, d;
+         long n;
+-        d = deadline_hit(s, now_ms(s));
+-        if (d != DL_NONE) {
+-            deadline_count(s, d);
+-            c->close_why = deadline_name(d);
+-            return -1;
+-        }
++        d = DL_NONE;
+         n = s->cfg.ops.send(s->cfg.ops.user, c->fd, s->mem.tx + c->tx_off,
+                             c->tx_len - c->tx_off, &native);
+         if (n > 0) {

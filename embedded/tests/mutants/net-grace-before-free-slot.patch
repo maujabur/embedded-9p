@@ -1,0 +1,15 @@
+# mutant: an expired grace refuses a waiter even when a slot is free
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -190,6 +190,10 @@
+     if (s->waiter.fd < 0)
+         return;
+     now = now_ms(s);
++    if (span_ms(now, s->waiter.t_start) >= s->cfg.grace_ms) {
++        waiter_drop(s, "grace period expired", 1);
++        return;
++    }
+     if (s->conn.fd < 0) {
+         int fd = s->waiter.fd;
+         e9p_net_peer peer = s->waiter.peer;

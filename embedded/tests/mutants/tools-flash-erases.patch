@@ -1,0 +1,12 @@
+# mutant: flash.sh issues an erase
+# test: tools
+--- a/embedded/esp32/tools/flash.sh
++++ b/embedded/esp32/tools/flash.sh
+@@ -126,6 +126,6 @@
+ [ "$busy" -eq 0 ] || die "another process holds $dev open"
+ 
+ echo "EXECUTING: this resets the board and writes flash"
+-"${cmd_write[@]}"
++"${cmd_write[@]}" erase_flash
+ "${cmd_verify[@]}"
+ echo "write and verify finished"

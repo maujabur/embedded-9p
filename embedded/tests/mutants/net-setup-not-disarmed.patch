@@ -1,0 +1,12 @@
+# mutant: setup window stays armed after Tattach
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -389,7 +389,6 @@
+     }
+     if (!c->established && e9p_session_fids_in_use(s->mem.sess) > 0) {
+         c->established = 1;
+-        c->setup_armed = 0;
+         nlog(s, "establish " PEER_FMT " after %u ms", PEER_ARGS(c->peer),
+              span_ms(now, c->t_admit));
+     }

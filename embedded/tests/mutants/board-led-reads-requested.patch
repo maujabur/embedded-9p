@@ -1,0 +1,13 @@
+# mutant: led read returns the requested state instead of the observed one
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -143,7 +143,7 @@
+         return slice(tmp, len, off, buf, count);
+     }
+     case N_LED:
+-        two[0] = state_char(b->obs_led);
++        two[0] = state_char(b->req_led);
+         return slice(two, 2, off, buf, count);
+     case N_LED_REQ:
+         two[0] = state_char(b->req_led);

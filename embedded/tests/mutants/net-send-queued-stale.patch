@@ -1,0 +1,13 @@
+# mutant: reply queue time taken before the callbacks
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -482,7 +482,7 @@
+                 int f;
+                 c->tx_len = tx_len;
+                 c->tx_off = 0;
+-                c->t_tx_progress = now_ms(s); /* queued after the callbacks */
++                c->t_tx_progress = now; /* queued after the callbacks */
+                 log_exchange(s);
+                 f = conn_flush(s);
+                 if (f < 0)

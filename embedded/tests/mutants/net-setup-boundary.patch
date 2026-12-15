@@ -1,0 +1,13 @@
+# mutant: setup deadline uses > instead of >=
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -335,7 +335,7 @@
+ {
+     const e9p_net_conn *c = &s->conn;
+     if (s->cfg.setup_timeout_ms && c->setup_armed &&
+-        span_ms(now, c->t_setup) >= s->cfg.setup_timeout_ms)
++        span_ms(now, c->t_setup) > s->cfg.setup_timeout_ms)
+         return DL_SETUP;
+     /* rx_have, not t_frame_start, says a frame is in progress: a clock that
+      * starts at zero would make a start time of 0 look like "no frame". */

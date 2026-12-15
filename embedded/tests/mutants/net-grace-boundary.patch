@@ -1,0 +1,13 @@
+# mutant: grace uses > instead of >=
+# test: net
+--- a/embedded/net/e9p_net.c
++++ b/embedded/net/e9p_net.c
+@@ -197,7 +197,7 @@
+         conn_start(s, fd, &peer);
+         return;
+     }
+-    if (span_ms(now, s->waiter.t_start) >= s->cfg.grace_ms)
++    if (span_ms(now, s->waiter.t_start) > s->cfg.grace_ms)
+         waiter_drop(s, "grace period expired", 1);
+ }
+ 
