@@ -1,0 +1,11 @@
+== environment
+git:    65fa7619a1a0762ae2026511ecf674bb5c1cee83
+kernel: Linux 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64
+date:   2026-12-15T00:44:18Z
+tools:  cc=cc (Debian 14.2.0-19) 14.2.0; bash=5.2.37(1)-release; python3=Python 3.13.5; mount=mount from util-linux 2.41.5 (libmount 2.41.5: selinux, smack, btrfs, verity, namespaces, idmapping, fd-based-mount, statmount, statx, assert, debug); timeout=timeout (GNU coreutils) 9.7
+build:  CFLAGS="-O2 -g" (scripts build with make CFLAGS="-O2 -g")
+phase:  functional   output: <checkout>/build/mount-run/20261215T004417Z-608863-functional
+binary: server=c47a843d58e916cdd985f077508d785d68afe2ff3eedb930348300439ef36aad probe=139fae69fb9d3f69ffe63ab4d967a3b08c0424c379ba1186401ffffabe0b8f72 (digests taken right after the build)
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=8192
+server: <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1
+ABORT: cannot load 9pnet_fd

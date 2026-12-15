@@ -1,0 +1,10 @@
+make: Entering directory '<checkout>'
+cc -O2 -g -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -Iexamples -c examples/synth.c -o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/synth.o
+cc -O2 -g -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -c src/posix/e9p_tcp.c -o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_tcp.o
+ar rcs <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/libe9p_tcp.a <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_tcp.o
+cc -O2 -g -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -c src/e9p_codec.c -o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_codec.o
+cc -O2 -g -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -c src/e9p_core.c -o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_core.o
+ar rcs <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/libe9p.a <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_codec.o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_core.o
+cc -O2 -g -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -Iexamples examples/e9p_synth_server.c <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/synth.o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/libe9p_tcp.a <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/libe9p.a -o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_synth_server
+cc -O2 -g -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror tests/errno_probe.c -o <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/errno_probe
+make: Leaving directory '<checkout>'

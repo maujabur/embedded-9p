@@ -1,0 +1,33 @@
+Tue Dec 15 00:42:58 UTC 2026
+65fa7619a1a0762ae2026511ecf674bb5c1cee83
+mounts
+/mnt/e9p absent
+/mnt/e9p2 absent
+modules
+processes
+listener
+Linux 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64
+gcc (Debian 14.2.0-19) 14.2.0
+tests/test_script_guards.sh: line 112: 601266 Killed                  bash -c 'trap "" TERM; exec sleep 60'
+test_script_guards: 213 passed, 0 failed
+tests/test_script_e2e.sh build
+test_script_e2e: 82 passed, 0 failed
+test_errno_oracle: 114 passed, 0 failed
+A
+exit=1
+build:  CFLAGS="-O2 -g" (scripts build with make CFLAGS="-O2 -g")
+phase:  functional   output: <checkout>/build/mount-run/20261215T004417Z-608863-functional
+binary: server=c47a843d58e916cdd985f077508d785d68afe2ff3eedb930348300439ef36aad probe=139fae69fb9d3f69ffe63ab4d967a3b08c0424c379ba1186401ffffabe0b8f72 (digests taken right after the build)
+mount:  mount -t 9p 127.0.0.1 /mnt/e9p -o trans=tcp,port=5640,version=9p2000,cache=none,msize=8192
+server: <checkout>/build/mount-run/20261215T004417Z-608863-functional/bin/e9p_synth_server --port 5640 --msize 4096 --conns 1 --waiting 1
+sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper
+sudo: a password is required
+ABORT: cannot load 9pnet_fd
+Tue Dec 15 00:44:18 UTC 2026
+65fa7619a1a0762ae2026511ecf674bb5c1cee83
+mounts
+/mnt/e9p absent
+/mnt/e9p2 absent
+modules
+processes
+listener

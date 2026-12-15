@@ -1,0 +1,35 @@
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -c src/e9p_codec.c -o build/e9p_codec.o
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -c src/e9p_core.c -o build/e9p_core.o
+ar rcs build/libe9p.a build/e9p_codec.o build/e9p_core.o
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Wno-missing-prototypes -Iinclude tests/test_codec.c build/libe9p.a -o build/test_codec
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Wno-missing-prototypes -Iinclude tests/test_core.c build/libe9p.a -o build/test_core
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -Iexamples -c examples/synth.c -o build/synth.o
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -c src/posix/e9p_tcp.c -o build/e9p_tcp.o
+ar rcs build/libe9p_tcp.a build/e9p_tcp.o
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Wno-missing-prototypes -Iinclude -Iexamples tests/test_tcp.c build/synth.o build/libe9p_tcp.a build/libe9p.a -o build/test_tcp
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -DE9P_TCP_TEST_HOOKS -c src/posix/e9p_tcp.c -o build/e9p_tcp_hooked.o
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Wno-missing-prototypes -Iinclude -Iexamples -Isrc/posix tests/test_tcp_faults.c build/synth.o build/e9p_tcp_hooked.o build/libe9p.a -o build/test_tcp_faults
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror tests/errno_probe.c -o build/errno_probe
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Wno-missing-prototypes -Itests tests/errno_emit.c -o build/errno_emit
+gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c99 -pedantic -Wall -Wextra -Wconversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Werror -Iinclude -Iexamples examples/e9p_synth_server.c build/synth.o build/libe9p_tcp.a build/libe9p.a -o build/e9p_synth_server
+build/test_codec
+  random fuzz: 300000 iterations, 2034 accepted
+  mutation fuzz: 300000 iterations, 133979 accepted
+136685 checks, 0 failures
+build/test_core
+  session fuzz: 400000 iterations, 400000 replies (318992 Rerror), 0 drops, peak fids 16
+1201619 checks, 0 failures
+build/test_tcp
+  accept flood: 40 rounds, worst iteration 1 ms, max accepts per iteration 4 (budget 4), budget hits 40
+test_tcp: 599 checks, 0 failures
+build/test_tcp_faults
+test_tcp_faults: 362 checks, 0 failures
+tests/test_errno_oracle.sh build/errno_probe build/errno_emit
+<checkout>/tests/lib_errno_oracle.sh: line 68: 599711 Segmentation fault      timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+<checkout>/tests/lib_errno_oracle.sh: line 68: 599847 Killed                  timeout -k 2 "$secs" ${PROBE_PREFIX:-} "$PROBE" "$@" > "$f" 2>&1 < /dev/null
+test_errno_oracle: 114 passed, 0 failed
+tests/test_script_guards.sh build
+tests/test_script_guards.sh: line 112: 601266 Killed                  bash -c 'trap "" TERM; exec sleep 60'
+test_script_guards: 213 passed, 0 failed
+tests/test_script_e2e.sh build
+test_script_e2e: 82 passed, 0 failed
