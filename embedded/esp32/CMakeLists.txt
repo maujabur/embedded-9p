@@ -59,7 +59,7 @@ else()
 endif()
 
 set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/components")
-set(PROJECT_VER "m003b-0")
+set(PROJECT_VER "m003c-0")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(e9p_esp32)

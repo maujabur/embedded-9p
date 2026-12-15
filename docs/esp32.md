@@ -543,7 +543,7 @@ tools/flash.sh --manifest builds/<dir>/frozen/manifest.txt --authorize <TOKEN> \
 
 # 3. gate 3, monitor (read-only capture; the capture is private)
 idf.py -B builds/<dir> -p "$PORT" monitor        # Ctrl-] to leave
-#    expect "embedded-9p m003b-0, v5.5.6", the plain-9P warning, then either the
+#    expect "embedded-9p m003c-0, v5.5.6", the plain-9P warning, then either the
 #    "no Wi-Fi credentials" line or "got IPv4 ..." and "listening on tcp/5640".
 ```
 
