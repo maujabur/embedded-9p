@@ -22,6 +22,9 @@
 # a deferred one (write, fstat, optional fsync, close, each recorded apart). It
 # asks for NO privilege beyond the functional phase's (no root probes) and keeps
 # every criterion: a zero-byte return is not a refusal. docs/linux-write-diagnosis.md.
+# Its parameters are the historical ones of M002-F A and are enforced, not
+# defaulted: MSIZE=8192, EXPECT_NEGOTIATED=4096, SERVER_ARGS="--msize 4096 --conns
+# 1 --waiting 1", no -o. A divergence stops the run before any diagnostic write.
 #
 # Phase "m002" is the post-M001/M002 validation list (setup window, established
 # idle, M001-R cases, invalid names); see docs/linux-mount-m002.md. Run it with
@@ -42,6 +45,7 @@ MNT=${MNT:-/mnt/e9p}
 EXTRA=""
 PHASE=functional
 MSIZE=${MSIZE:-8192}
+SERVER_ARGS_GIVEN=${SERVER_ARGS+1}
 SERVER_ARGS=${SERVER_ARGS:-"--conns 4 --waiting 1 --grace-ms 3000"}
 while getopts "o:p:" o; do case $o in o) EXTRA=",$OPTARG";; p) PHASE=$OPTARG;; *) exit 2;; esac; done
 case $PHASE in functional|recovery|length|m002|wdiag) ;; *) echo "bad phase"; exit 2;; esac
@@ -53,6 +57,15 @@ case $PHASE in functional|recovery|length|m002|wdiag) ;; *) echo "bad phase"; ex
 . "$ROOT/tests/lib_msize.sh"
 . "$ROOT/tests/lib_errno_oracle.sh"
 . "$ROOT/tests/lib_env.sh"
+. "$ROOT/tests/lib_wdiag.sh"
+
+# H4: phase wdiag reproduces the historical parameters of M002-F A. Unset means
+# "the historical value"; any other value stops the run before anything is touched.
+if [ "$PHASE" = wdiag ]; then
+  [ -n "$SERVER_ARGS_GIVEN" ] || SERVER_ARGS=$WD_SERVER_ARGS_REQUIRED
+  EXPECT_NEGOTIATED=${EXPECT_NEGOTIATED-$WD_NEGOTIATED}
+  wdiag_static_check "$MSIZE" "$EXPECT_NEGOTIATED" "$EXTRA" "$SERVER_ARGS" || { echo "ABORT: phase wdiag: $WD_WHY. Nothing was touched."; exit 1; }
+fi
 
 LEN_ON=1; case "$SERVER_ARGS" in *--no-length*) LEN_ON=0;; esac
 MOUNT_OPTS="trans=tcp,port=$PORT,version=9p2000,cache=none,msize=$MSIZE$EXTRA"
@@ -113,6 +126,7 @@ ALIVE=alive
 # registered mount, nothing mounted below it, mountinfo readable. Otherwise the
 # state checks are SKIPPED and reported; nothing new is done to a mount in doubt.
 DIAG_DIR=$OUT/diag; mkdir -p "$DIAG_DIR"
+[ -d "$DIAG_DIR" ] && [ -w "$DIAG_DIR" ] || { echo "ABORT: cannot create the diagnostic directory $DIAG_DIR"; exit 1; }
 post_safe() {
   local rc
   SAFE_WHY=""
@@ -126,6 +140,12 @@ post_safe() {
 }
 # shellcheck disable=SC2034  # read by tests/lib_errno_oracle.sh
 SAFE=post_safe
+# H1/H2: the oracle calls this when trust in the mount is lost or when a case
+# cannot be recorded/judged. The body ends HERE; the EXIT trap runs only the
+# protected cleanup (identity-checked umount, no new operation on the mount).
+oracle_stop() { say "ABORT: $1"; say "      no further operation is made on the mount; only the protected cleanup follows"; exit 1; }
+# shellcheck disable=SC2034
+ORACLE_ABORT_HOOK=oracle_stop
 eq()    { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2' want '$3'"; fi; }
 # Every test below writes: never let one run outside OUR 9p mount.
 require_mounted() { _owned_still "$MNT" || { say "ABORT: $MNT is not the 9p mount this run created"; exit 1; }; }
@@ -564,36 +584,72 @@ fi
 
 if [ "$PHASE" = wdiag ] && [ "$SKIP_BODY" = 0 ]; then
 say "== write diagnostics (immediate vs deferred error)"
-# Every case is independent (its own open file), runs to completion and keeps its
-# record in $DIAG_DIR whether it passes or not. The expectations are those of the
-# functional phase and are NOT relaxed: a write that returns 0 bytes, or any other
-# short count, fails the client verdict. Each wseq call is open, ONE write, fstat,
-# optional fsync, close; the DIAG lines show which call, if any, carried the error.
-head -c 16384 /dev/urandom > "$OUT/rand16k"
-control_ok() { # DESC PROBE_ARGS... : a write that must succeed, recorded like the others
-  local d=$1 n0 n1; shift
-  n0=$(log_count); run_probe 30 "$@"; n1=$(log_count)
-  REC_RC=$RUN_RC; REC_OUT=$RUN_OUT; REC_DIAG=$RUN_DIAG
-  oracle_record "$d" "$n0" "$n1" "control" "$@"
-  if [ "$RUN_RC" = 0 ] && [ "$RUN_OUT" = "RESULT v1 status=ok" ]; then ok "$d"; else bad "$d" "rc=$RUN_RC ${RUN_OUT//$'\n'/ | }"; fi
+# ---- gate: the configuration of M002-F A, shown by THIS run's evidence, before
+# the first write. A divergence ends the run here.
+if [ "$STUB_MODE" = 1 ]; then
+  # test doubles: E9P_STUB_WIRE="PEER REQUESTED ACCEPTED NEGOTIATED" stands for what a
+  # kernel client would have put on the wire and in the mount line.
+  [ -n "${E9P_STUB_WIRE:-}" ] || { say "ABORT: STUB MODE needs E9P_STUB_WIRE to run the wdiag body"; exit 1; }
+  read -r _sp _sr _sa _sn <<<"$E9P_STUB_WIRE"
+  printf '[1.000]   %s Tversion msize=%s -> Rversion msize=%s\n' "$_sp" "$_sr" "$_sa" >> "$OUT/server.log"
+  msize_collect "$OUT/server.log" "x x 9p msize=$_sn,trans=tcp" "$MSIZE"
+fi
+wdiag_wire_gate "$OUT/server.log" || { say "ABORT: phase wdiag: $WD_WHY. No diagnostic write was made."; exit 1; }
+say "INFO  gate passed: $M_DESC; connection $SESSION_PEER; iounit $WIRE_IOUNIT (4072 + 24 = 4096)"
+# Every case is independent (its own open file), starts from a VERIFIED state, runs
+# to completion and keeps its record in $DIAG_DIR whether it passes or not. The
+# expectations are those of the functional phase and are NOT relaxed: a write that
+# returns 0 bytes, or any other short count, fails the client verdict. Each wseq call
+# is open, ONE write, fstat, optional fsync, close; the DIAG lines show which call,
+# if any, carried the error. A failed preparation, a failed control, a lost mount or
+# an incomplete record ends the body at once (oracle_stop).
+head -c 16384 /dev/urandom > "$OUT/rand16k" || { say "ABORT: cannot create the reference content"; exit 1; }
+REF_SHA=$(sha256_file "$OUT/rand16k") && [ "$(stat -c %s "$OUT/rand16k")" = 16384 ] || { say "ABORT: the 16 KiB reference is not what it should be"; exit 1; }
+wd_stop() { say "ABORT: $1"; say "      no further operation is made on the mount; only the protected cleanup follows"; exit 1; }
+# a preparation: the mount must still be ours, the step is bounded, and its result is read back
+wd_need() { # DESC CMD...
+  local d=$1; shift
+  post_safe || wd_stop "trust in the mount was lost before the preparation '$d' ($SAFE_WHY)"
+  CTL_WHY=""
+  "$@" || wd_stop "preparation failed: $d: ${CTL_WHY:-no reason}"
+  say "INFO  prepared and verified: $d"
 }
+wd_ctl() { expect_write_ok "$@" || wd_stop "control failed: $1; the refusal results would mean nothing (see $DIAG_DIR)"; }
+wd_prep_ref_scratch() { wd_prep_scratch "$MNT" "$OUT/rand16k" 16384 "$REF_SHA"; }
+STATE_PATHS=""
 say "-- controls: writes that must succeed (sizes 1 and iounit = msize 4096 - 24)"
-echo 0 > "$MNT/gpio/led"
-control_ok "led '1' via write(), no error expected" wseq "$MNT/gpio/led" wronly,trunc - $'1\n'
-echo 0 > "$MNT/gpio/led"
-cat "$OUT/rand16k" > "$MNT/scratch" 2>/dev/null
-control_ok "scratch 1 byte at offset 0" wseq "$MNT/scratch" wronly 0 @1
-control_ok "scratch 4072 bytes at offset 0" wseq "$MNT/scratch" wronly 0 @4072
-control_ok "scratch 4072 bytes at offset 0 + fsync" wseq "$MNT/scratch" wronly 0 @4072 fsync
-cat "$OUT/rand16k" > "$MNT/scratch" 2>/dev/null
+wd_need "led = 0" wd_prep_led0 "$MNT"
+CTL_PRE=(chk_content "$MNT/gpio/led" 0); CTL_POST=(chk_content "$MNT/gpio/led" 1)
+STATE_PATHS="$MNT/gpio/led" wd_ctl "led '1' via write(), no error expected" wseq "$MNT/gpio/led" wronly,trunc - $'1\n'
+wd_need "led = 0" wd_prep_led0 "$MNT"
+wd_need "scratch = reference" wd_prep_ref_scratch
+CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 1 A)")
+STATE_PATHS="$MNT/scratch" wd_ctl "scratch 1 byte at offset 0" wseq "$MNT/scratch" wronly 0 @1:A
+wd_need "scratch = reference" wd_prep_ref_scratch
+CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 4072 B)")
+STATE_PATHS="$MNT/scratch" wd_ctl "scratch 4072 bytes at offset 0" wseq "$MNT/scratch" wronly 0 @4072:B
+wd_need "scratch = reference" wd_prep_ref_scratch
+CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$(overlay_sha "$OUT/rand16k" 0 4072 C)")
+STATE_PATHS="$MNT/scratch" wd_ctl "scratch 4072 bytes at offset 0 + fsync" wseq "$MNT/scratch" wronly 0 @4072:C fsync
 say "-- refusals by the server: does the error reach the client, and when?"
-STATE_PATHS="$MNT/gpio/led" expect_errno "wdiag led '2\\n' write()" write EIO "118:Invalid argument" wseq "$MNT/gpio/led" wronly,trunc - $'2\n'
-STATE_PATHS="$MNT/gpio/led" expect_errno "wdiag led '2\\n' write() + fsync" write EIO "118:Invalid argument" wseq "$MNT/gpio/led" wronly,trunc - $'2\n' fsync
-STATE_PATHS="$MNT/gpio/led" expect_errno "wdiag led 'x' write()" write EIO "118:Invalid argument" wseq "$MNT/gpio/led" wronly,trunc - x
-STATE_PATHS="$MNT/scratch" expect_errno "wdiag scratch 1 byte past capacity" pwrite ENOSPC "118:No space left on device" wseq "$MNT/scratch" wronly 16384 @1
-STATE_PATHS="$MNT/scratch" expect_errno "wdiag scratch 4096 past capacity" pwrite ENOSPC "118:No space left on device" wseq "$MNT/scratch" wronly 16384 @4096
-STATE_PATHS="$MNT/scratch" expect_errno "wdiag scratch 4096 past capacity + fsync" pwrite ENOSPC "118:No space left on device" wseq "$MNT/scratch" wronly 16384 @4096 fsync
-say "INFO  records: $DIAG_DIR (one file per case; the server log lines carry tag, fid, offset and count, never payload)"
+# Each refusal starts from the verified starting state (not from what the previous one left).
+wd_refuse_led() { # DESC SPEC-ARGS...
+  wd_need "led = 0" wd_prep_led0 "$MNT"
+  CTL_PRE=(chk_content "$MNT/gpio/led" 0); CTL_POST=(chk_content "$MNT/gpio/led" 0)
+  STATE_PATHS="$MNT/gpio/led" expect_errno "$1" write EIO "118:Invalid argument" "${@:2}"
+}
+wd_refuse_scratch() {
+  wd_need "scratch = reference" wd_prep_ref_scratch
+  CTL_PRE=(chk_file "$MNT/scratch" 16384 "$REF_SHA"); CTL_POST=(chk_file "$MNT/scratch" 16384 "$REF_SHA")
+  STATE_PATHS="$MNT/scratch" expect_errno "$1" pwrite ENOSPC "118:No space left on device" "${@:2}"
+}
+wd_refuse_led     "wdiag led '2\\n' write()" wseq "$MNT/gpio/led" wronly,trunc - $'2\n'
+wd_refuse_led     "wdiag led '2\\n' write() + fsync" wseq "$MNT/gpio/led" wronly,trunc - $'2\n' fsync
+wd_refuse_led     "wdiag led 'x' write()" wseq "$MNT/gpio/led" wronly,trunc - x
+wd_refuse_scratch "wdiag scratch 1 byte past capacity" wseq "$MNT/scratch" wronly 16384 @1
+wd_refuse_scratch "wdiag scratch 4096 past capacity" wseq "$MNT/scratch" wronly 16384 @4096
+wd_refuse_scratch "wdiag scratch 4096 past capacity + fsync" wseq "$MNT/scratch" wronly 16384 @4096 fsync
+say "INFO  records: $DIAG_DIR (one file per case; the server log lines carry tag, fid, offset and count, never payload; the complete server log is $OUT/server.log)"
 fi
 
 if [ "$PHASE" = recovery ]; then

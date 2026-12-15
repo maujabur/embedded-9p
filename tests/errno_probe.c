@@ -19,7 +19,9 @@
  *                       optional fsync and close, ALL attempted even after a
  *                       failed or short write, each recorded separately in the
  *                       diagnostic file. DATA "@N" means N bytes of 'x'
- *                       (1..65536); anything else is the literal bytes. N or
+ *                       (1..65536), "@N:C" the same filled with the single
+ *                       character C (letters/digits) so that two writes can
+ *                       be told apart; anything else is the literal bytes. N or
  *                       the literal length must be > 0: a zero-length write
  *                       is not an experiment and is a usage error.
  *
@@ -43,6 +45,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -89,22 +92,85 @@ static int fail(const char *stage, int e)
 
 /* One diagnostic line per call; no-op unless E9P_PROBE_DIAG is set. e is the
  * errno captured right after the call (only used when ret < 0). */
+static int diag_bad; /* a requested DIAG line could not be written */
+
 static void diag(const char *step, long long ret, int e, long long off,
                  long long want)
 {
     const char *path = getenv("E9P_PROBE_DIAG");
     FILE *f;
     char b[24];
-    if (!path || !*path || !(f = fopen(path, "a")))
+    int bad = 0;
+    if (!path || !*path)
         return;
-    fprintf(f, "DIAG v1 step=%s ret=%lld errno=%s", step, ret,
-            ret < 0 ? errname(e, b, sizeof b) : "-");
-    if (off >= 0)
-        fprintf(f, " off=%lld", off);
-    if (want >= 0)
-        fprintf(f, " want=%lld", want);
-    fputc('\n', f);
-    fclose(f);
+    if (!(f = fopen(path, "a"))) {
+        diag_bad = 1;
+        return;
+    }
+    if (fprintf(f, "DIAG v1 step=%s ret=%lld errno=%s", step, ret,
+                ret < 0 ? errname(e, b, sizeof b) : "-") < 0)
+        bad = 1;
+    if (off >= 0 && fprintf(f, " off=%lld", off) < 0)
+        bad = 1;
+    if (want >= 0 && fprintf(f, " want=%lld", want) < 0)
+        bad = 1;
+    if (fputc('\n', f) == EOF)
+        bad = 1;
+    if (fclose(f) != 0)
+        bad = 1;
+    if (bad)
+        diag_bad = 1;
+}
+
+/* With E9P_PROBE_DIAG set, the file must be appendable BEFORE the target is
+ * touched: an experiment that cannot be recorded is not started. */
+static int diag_preflight(void)
+{
+    const char *path = getenv("E9P_PROBE_DIAG");
+    FILE *f;
+    if (!path || !*path)
+        return 0;
+    if (!(f = fopen(path, "a")))
+        return -1;
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+/* Offset/length validation shared by every operation that takes one. */
+static int parse_off(const char *s, off_t *out)
+{
+    char *end;
+    long long v;
+    off_t o;
+    if (!s || !*s)
+        return -1;
+    errno = 0;
+    v = strtoll(s, &end, 10);
+    if (errno || *end || v < 0)
+        return -1;
+    o = (off_t)v;
+    if (o < 0 || (long long)o != v)
+        return -1; /* does not fit in off_t on this platform */
+    *out = o;
+    return 0;
+}
+
+static off_t off_max(void)
+{
+    return (off_t)(((unsigned long long)1 << (sizeof(off_t) * 8 - 1)) - 1);
+}
+
+static int parse_len(const char *s, size_t cap, size_t *out)
+{
+    char *end;
+    unsigned long v;
+    if (!s || !*s)
+        return -1;
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (errno || *end || s[0] == '-' || v > cap)
+        return -1;
+    *out = (size_t)v;
+    return 0;
 }
 
 static int usage(void)
@@ -135,13 +201,18 @@ static int parse_flags(const char *s, int *out)
     return 0;
 }
 
-int main(int argc, char **argv)
+static int run(int argc, char **argv)
 {
     const char *op = argc > 2 ? argv[1] : NULL, *path = argc > 2 ? argv[2] : NULL;
     int fd;
 
     if (!op)
         return usage();
+    if ((!strcmp(op, "open") || !strcmp(op, "pwrite") || !strcmp(op, "wseq")) &&
+        diag_preflight() < 0) {
+        fputs("errno_probe: E9P_PROBE_DIAG cannot be appended to; nothing attempted\n", stderr);
+        return 2;
+    }
     if (!strcmp(op, "open") && argc >= 4) {
         int fl;
         if (parse_flags(argv[3], &fl) < 0)
@@ -179,11 +250,12 @@ int main(int argc, char **argv)
         }
     } else if (!strcmp(op, "pwrite") && argc == 5) {
         static char buf[65536];
-        char *end;
-        long long off = strtoll(argv[3], &end, 10);
-        long len = strtol(argv[4], NULL, 10);
+        off_t off;
+        size_t len;
         ssize_t w;
-        if (*end || off < 0 || len < 0 || (size_t)len > sizeof buf)
+        int cr, ce;
+        if (parse_off(argv[3], &off) < 0 || parse_len(argv[4], sizeof buf, &len) < 0 ||
+            off > off_max() - (off_t)len)
             return usage();
         memset(buf, 'x', sizeof buf);
         fd = open(path, O_WRONLY);
@@ -193,28 +265,30 @@ int main(int argc, char **argv)
             if (fd < 0)
                 return fail("open", e);
         }
-        w = pwrite(fd, buf, (size_t)len, (off_t)off);
+        w = pwrite(fd, buf, len, off);
         {
-            int e = errno, cr, ce;
-            diag("pwrite", (long long)w, e, off, len);
+            int e = errno;
+            diag("pwrite", (long long)w, e, (long long)off, (long long)len);
             cr = close(fd);
             ce = errno;
             diag("close", cr, ce, -1, -1);
             if (w < 0)
                 return fail("pwrite", e);
         }
-        if (w != len) {
-            printf("RESULT v1 status=short stage=pwrite wrote=%zd want=%ld\n",
+        if ((size_t)w != len) {
+            printf("RESULT v1 status=short stage=pwrite wrote=%zd want=%zu\n",
                    w, len);
             return 3;
         }
+        if (cr < 0) /* an isolated close error is a failure, not a success */
+            return fail("close", ce);
     } else if (!strcmp(op, "wseq") && (argc == 6 || argc == 7)) {
         /* one write, then everything that could report a deferred error */
         static char buf[65536];
         const char *data = argv[5];
         size_t len;
         int fl, do_sync = 0, we = 0, cr, ce, fr, fe = 0, sr, se;
-        long long off = -1;
+        off_t off = -1;
         ssize_t w;
         struct stat st;
         if (argc == 7) {
@@ -224,25 +298,37 @@ int main(int argc, char **argv)
         }
         if (parse_flags(argv[3], &fl) < 0)
             return usage();
-        if (strcmp(argv[4], "-")) {
-            char *end;
-            off = strtoll(argv[4], &end, 10);
-            if (!*argv[4] || *end || off < 0)
-                return usage();
-        }
+        if (strcmp(argv[4], "-") && parse_off(argv[4], &off) < 0)
+            return usage();
         if (data[0] == '@') {
-            char *end;
-            long n = strtol(data + 1, &end, 10);
-            if (!data[1] || *end || n <= 0 || (size_t)n > sizeof buf)
+            size_t n;
+            char fill = 'x';
+            char num[16];
+            const char *colon = (strchr)(data + 1, ':');
+            size_t nl = colon ? (size_t)(colon - (data + 1)) : strlen(data + 1);
+            if (nl == 0 || nl >= sizeof num)
                 return usage();
-            memset(buf, 'x', (size_t)n);
+            memcpy(num, data + 1, nl);
+            num[nl] = 0;
+            if (parse_len(num, sizeof buf, &n) < 0 || n == 0)
+                return usage();
+            if (colon) {
+                if (strlen(colon) != 2 || !((colon[1] >= 'A' && colon[1] <= 'Z') ||
+                                             (colon[1] >= 'a' && colon[1] <= 'z') ||
+                                             (colon[1] >= '0' && colon[1] <= '9')))
+                    return usage();
+                fill = colon[1];
+            }
+            memset(buf, fill, n);
             data = buf;
-            len = (size_t)n;
+            len = n;
         } else {
             len = strlen(data);
         }
         if (len == 0)
             return usage(); /* a zero-length write proves nothing */
+        if (off >= 0 && off > off_max() - (off_t)len)
+            return usage(); /* offset + length does not fit in off_t */
         fd = open(path, fl, 0666);
         {
             int e = errno;
@@ -252,7 +338,7 @@ int main(int argc, char **argv)
         }
         w = off < 0 ? write(fd, data, len) : pwrite(fd, data, len, (off_t)off);
         we = errno;
-        diag(off < 0 ? "write" : "pwrite", (long long)w, we, off, (long long)len);
+        diag(off < 0 ? "write" : "pwrite", (long long)w, we, (long long)off, (long long)len);
         sr = fstat(fd, &st);
         se = errno;
         diag("fstat", sr, se, -1, -1);
@@ -316,11 +402,10 @@ int main(int argc, char **argv)
         if (unlink(path) < 0)
             return fail("unlink", errno);
     } else if (!strcmp(op, "truncate") && argc == 4) {
-        char *end;
-        long long len = strtoll(argv[3], &end, 10);
-        if (*end || len < 0)
+        off_t len;
+        if (parse_off(argv[3], &len) < 0)
             return usage();
-        if (truncate(path, (off_t)len) < 0)
+        if (truncate(path, len) < 0)
             return fail("truncate", errno);
     } else if (!strcmp(op, "chmod") && argc == 4) {
         if (chmod(path, (mode_t)strtol(argv[3], NULL, 8)) < 0)
@@ -330,4 +415,14 @@ int main(int argc, char **argv)
     }
     puts("RESULT v1 status=ok");
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int rc = run(argc, argv);
+    if (diag_bad) {
+        fputs("errno_probe: a DIAG line could not be written; the record is incomplete\n", stderr);
+        return 4;
+    }
+    return rc;
 }

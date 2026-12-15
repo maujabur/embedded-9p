@@ -232,15 +232,17 @@ stub "$(RERR_IDS "echo ran > \"\$T/probe-ran\"; $SHORT0")"; rm -f "$T/probe-ran"
 ALIVE=dead_after run expect_errno "z5" write EIO "118:Invalid argument" x
 verdict bad "short write on a session that then died: client and state both fail" "client=FAIL protocol=PASS state=FAIL.*no longer works"
 rm -f "$T/probe-ran"
-# SAFE: when ownership is in doubt the mount is not touched again
+# SAFE: when ownership is in doubt the mount is not touched again. Since M002-I
+# SAFE is consulted before the precondition checks and right before the probe, so
+# these cases lose trust only AFTER the probe (two successful consultations).
 n=0; counting_alive() { n=$((n + 1)); return 0; }
-unsafe() { SAFE_WHY="mount no longer ours"; return 1; }
+sn=0; late_unsafe() { sn=$((sn + 1)); if [ "$sn" -le 2 ]; then return 0; fi; SAFE_WHY="mount no longer ours"; return 1; }
 stub "$(RERR_IDS "$SHORT0")"
-SAFE=unsafe ALIVE=counting_alive run expect_errno "z6" write EIO "118:Invalid argument" x
+sn=0; SAFE=late_unsafe ALIVE=counting_alive run expect_errno "z6" write EIO "118:Invalid argument" x
 verdict bad "unsafe: state checks skipped and reported" "client=FAIL protocol=PASS state=SKIPPED.*mount no longer ours"
 [ "$n" = 1 ] && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL  SAFE=unsafe still touched the mount ($n ALIVE calls, want 1)"; }
-stub "$R1"; n=0
-SAFE=unsafe ALIVE=counting_alive run expect_errno "z7" open ENOENT - x
+stub "$R1"; n=0; sn=0
+SAFE=late_unsafe ALIVE=counting_alive run expect_errno "z7" open ENOENT - x
 verdict bad "a correct refusal still fails when the mount cannot be verified" "client=PASS protocol=n/a state=SKIPPED"
 safe_ok() { return 0; }
 SAFE=safe_ok run expect_errno "z8" open ENOENT - x;           verdict ok "SAFE passes: unchanged result" "client=PASS protocol=n/a state=PASS"

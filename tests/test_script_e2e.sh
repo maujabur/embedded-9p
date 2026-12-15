@@ -33,7 +33,7 @@ reset_world() {
   kill_holders; rm -rf "${T:?}/mnt" "${T:?}/mnt2" "${T:?}/out"; mkdir -p "$T/mnt"
   printf 'embedded-9p synth 0\n' > "$T/mnt/version"; : > "$T/mnt/scratch"
   chmod 644 "$MOUNTINFO" 2>/dev/null; echo 100 > "$STUB_NEXT_ID"; : > "$MOUNTINFO"; : > "$STUB_LOG"
-  unset STUB_MOUNT_FAIL STUB_MOUNT_TWICE STUB_UMOUNT_FAIL STUB_UMOUNT_ALWAYS_FAIL STUB_DESCENDANT STUB_REFUSE_MNT STUB_REFUSE_PORT STUB_HOLD_PORT
+  unset FK_MODE FK_HOOK_AT FK_HOOK E9P_STUB_WIRE STUB_MOUNT_FAIL STUB_MOUNT_TWICE STUB_UMOUNT_FAIL STUB_UMOUNT_ALWAYS_FAIL STUB_DESCENDANT STUB_REFUSE_MNT STUB_REFUSE_PORT STUB_HOLD_PORT
   PORT=$(free_port); export PORT
 }
 calls() { grep -c -- "$1" "$STUB_LOG"; }
@@ -78,23 +78,117 @@ server_gone && t_ok || t_bad "recovery: server still listening"
 # no reader of ours remains: nothing below this shell holds the fake mount files open
 sleep 0.3; [ -z "$(pgrep -f "cat $T/mnt/version" 2>/dev/null)" ] && t_ok || t_bad "recovery: a reader process remains"
 
-# ---- 3b. M002-G: the wdiag body runs to the end on a plain directory (no kernel
-# client, so no case can be refused: every refusal case must FAIL, each with its
-# own record and the three verdicts apart; the controls must pass)
-reset_world; mkdir -p "$T/mnt/gpio"; echo 0 > "$T/mnt/gpio/led"
-E9P_STUB_SKIP_BODY=0 run "$SMOKE" -p wdiag
-[ "$RC" != 0 ] && t_ok || t_bad "wdiag on a plain directory: refusals cannot happen, the run must fail"
+# ---- 3b. M002-G/M002-I: the wdiag body, run to the end with a TEST DOUBLE of the
+# kernel client (tests/fake_kernel_probe.sh: it appends the server-log lines a real
+# exchange would leave and emulates the refusals; accepted writes are really done
+# by the real probe on the plain directory). No real mount: this exercises the
+# script's gates, preparation, controls, correlation, abort and cleanup paths.
+PB=$T/prebuilt; mkdir -p "$PB"; cp "$BUILD/e9p_synth_server" "$PB/"; cp "$ROOT/tests/fake_kernel_probe.sh" "$PB/errno_probe"
+export FK_REAL=$BUILD/errno_probe FK_CALLS=$T/calls
+wd_world() { # fresh world for the fake kernel
+  reset_world; : > "$FK_CALLS"; rm -f "$FK_CALLS.ids"
+  mkdir -p "$T/mnt/gpio"; echo 0 > "$T/mnt/gpio/led"
+  unset FK_MODE FK_HOOK_AT FK_HOOK
+  export FK_LOG=$T/out/server.log E9P_STUB_WIRE="127.0.0.1:40000 8192 4096 4096"
+}
+wd_run() { E9P_STUB_PREBUILT=$PB E9P_STUB_SKIP_BODY=0 run "$SMOKE" -p wdiag; }
+wseqs() { grep -c '^wseq' "$FK_CALLS"; }
+
+wd_world; wd_run
+want "wdiag (fake kernel): exit 0" "$RC" 0
 has "wdiag: ran its body" "== write diagnostics" "$OUTTXT"
-has "wdiag: controls pass" "PASS  scratch 4072 bytes at offset 0 + fsync" "$OUTTXT"
-has "wdiag: a write that succeeded is not a refusal" "client=FAIL protocol=FAIL state=PASS" "$OUTTXT"
-has "wdiag: the client verdict says why" "the operation SUCCEEDED" "$OUTTXT"
+has "wdiag: the configuration gate passed first" "gate passed: client_requested_msize=8192 server_max_msize=4096" "$OUTTXT"
+has "wdiag: four controls" "PASS  scratch 4072 bytes at offset 0 + fsync" "$OUTTXT"
+has "wdiag: refusals judged on all four verdicts" "client=PASS protocol=PASS state=PASS evidence=OK" "$OUTTXT"
+has "wdiag: every case passed (mount, 4 controls, 6 refusals)" "RESULT: 11 passed, 0 failed" "$OUTTXT"
+hasnt "wdiag" "ABORT" "$OUTTXT"; hasnt "wdiag" "RESIDUE" "$OUTTXT"
 want "wdiag: one record per case (4 controls + 6 refusals)" "$(ls "$T"/out/diag/*.txt 2>/dev/null | wc -l)" 10
-hasnt "wdiag" "RESIDUE" "$OUTTXT"
+want "wdiag: exactly ten diagnostic writes" "$(wseqs)" 10
 want "wdiag: mountinfo empty" "$(wc -l < "$MOUNTINFO")" 0
 server_gone && t_ok || t_bad "wdiag: server still listening"
 grep -q 'step=write ret=2 errno=- want=2' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the write return"
-grep -q 'step=close ret=0' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the close result"
 grep -q 'step=fsync ret=0' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no record carries the fsync result"
+grep -q 'step=write ret=-1 errno=EIO want=2' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: no refusal record"
+grep -l 'wire:       seg1: off=0 count=4072 ok rcount=4072' "$T"/out/diag/*.txt >/dev/null && t_ok || t_bad "wdiag: no record carries the wire correlation"
+grep -qE 'data 4096 bytes' "$T"/out/diag/*.txt && grep -qE 'data 4072 bytes' "$T"/out/diag/*.txt && t_ok || t_bad "wdiag: effective sizes not recorded"
+
+# A phenomenon of M002-F A: the client got zero bytes; it must stay a FAILURE, body continues
+wd_world; export FK_MODE=zero; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "wdiag zero-byte refusals must fail the run"
+has "wdiag zero: the controls still pass" "PASS  scratch 4072 bytes at offset 0" "$OUTTXT"
+has "wdiag zero: client fails, protocol passes" "client=FAIL protocol=PASS state=PASS evidence=OK" "$OUTTXT"
+want "wdiag zero: all ten writes were made" "$(wseqs)" 10
+hasnt "wdiag zero" "RESIDUE" "$OUTTXT"
+unset FK_MODE
+
+# H1: initial descendant (the audit's first counterexample): NOT ONE diagnostic write
+wd_world; export STUB_DESCENDANT=1; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "H1 descendant at start must not exit 0"
+has "H1 initial: says why" "trust in the mount was lost before the preparation" "$OUTTXT"
+want "H1 initial: no diagnostic write at all" "$(wseqs)" 0
+want "H1 initial: scratch untouched (empty)" "$(wc -c < "$T/mnt/scratch" | tr -d ' ')" 0
+want "H1 initial: led untouched" "$(cat "$T/mnt/gpio/led")" 0
+want "H1 initial: no umount of a mount with a descendant" "$(calls '^umount ')" 0
+unset STUB_DESCENDANT
+# H1: a descendant appears in the middle (the audit's second counterexample: 4 probes ran after it)
+for at in 1 3 6 10; do
+  wd_world; export FK_HOOK_AT=$at FK_HOOK='echo "99 29 0:99 / $MNT/sub rw - tmpfs t rw" >> "$MOUNTINFO"'; wd_run
+  [ "$RC" != 0 ] && t_ok || t_bad "H1 late descendant at write $at must not exit 0"
+  has "H1 late@$at" "ABORT" "$OUTTXT"
+  want "H1 late@$at: not one probe after the loss" "$(wseqs)" "$at"
+  want "H1 late@$at: no umount issued" "$(calls '^umount ')" 0
+done
+# identity changed under us, a stacked mount at the same point, an unreadable table
+wd_world; export FK_HOOK_AT=4 FK_HOOK='sed -i "s/^[0-9]* /7777 /" "$MOUNTINFO"'; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "H1 identity change must not exit 0"
+want "H1 identity change: nothing after write 4" "$(wseqs)" 4
+has "H1 identity change: the reason" "no longer ours" "$OUTTXT"
+wd_world; export FK_HOOK_AT=5 FK_HOOK='echo "98 29 0:98 / $MNT rw - 9p x rw" >> "$MOUNTINFO"'; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "H1 stacked mount must not exit 0"
+want "H1 stacked mount: nothing after write 5" "$(wseqs)" 5
+if [ "$(id -u)" != 0 ]; then
+  wd_world; export FK_HOOK_AT=7 FK_HOOK='chmod 000 "$MOUNTINFO"'; wd_run
+  [ "$RC" != 0 ] && t_ok || t_bad "H1 unreadable table must not exit 0"
+  want "H1 unreadable table: nothing after write 7" "$(wseqs)" 7
+  has "H1 unreadable table: the reason" "unreadable" "$OUTTXT"
+  chmod 644 "$MOUNTINFO"
+fi
+unset FK_HOOK_AT FK_HOOK
+
+# H2/H3: a control that does nothing (the audit's second counterexample) stops the body at the first control
+wd_world; export FK_MODE=noop; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "H3 no-op controls must not exit 0"
+has "H3 noop: inconclusive" "INCONCLUSIVE" "$OUTTXT"
+hasnt "H3 noop: no control passes" "PASS  led '1'" "$OUTTXT"
+want "H3 noop: the body stopped at the first control" "$(wseqs)" 1
+want "H3 noop: the record of the failed control is kept" "$(ls "$T"/out/diag/*.txt 2>/dev/null | wc -l)" 1
+hasnt "H3 noop" "RESIDUE" "$OUTTXT"
+wd_world; export FK_MODE=nodiag; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "H2 a probe without DIAG must not exit 0"
+has "H2 nodiag: inconclusive and stopped" "INCONCLUSIVE" "$OUTTXT"
+want "H2 nodiag: stopped at the first control" "$(wseqs)" 1
+unset FK_MODE
+
+# H4: configuration other than the one of M002-F A stops the run before anything
+for cfg in "SERVER_ARGS=--conns 4 --waiting 1 --grace-ms 3000" "SERVER_ARGS=--msize 8192 --conns 1 --waiting 1" "SERVER_ARGS=--msize 4096 --conns 2 --waiting 1" "MSIZE=4096" "EXPECT_NEGOTIATED=8192"; do
+  wd_world; ( export "${cfg?}"; E9P_STUB_PREBUILT=$PB E9P_STUB_SKIP_BODY=0 run "$SMOKE" -p wdiag; echo "$RC" > "$T/rc"; printf '%s' "$OUTTXT" > "$T/outtxt" )
+  RC=$(cat "$T/rc"); OUTTXT=$(cat "$T/outtxt")
+  want "H4 '$cfg': exit 1" "$RC" 1
+  has "H4 '$cfg': says it is not the historical setup" "ABORT: phase wdiag:" "$OUTTXT"
+  want "H4 '$cfg': nothing touched (no sudo call)" "$(wc -l < "$STUB_LOG")" 0
+  want "H4 '$cfg': no diagnostic write" "$(wseqs)" 0
+done
+wd_world; ( OUT=$T/out; E9P_STUB_PREBUILT=$PB E9P_STUB_SKIP_BODY=0 "$SMOKE" -p wdiag -o cache=loose > "$T/outtxt" 2>&1; echo $? > "$T/rc" )
+want "H4 -o extra options: exit 1" "$(cat "$T/rc")" 1
+# the wire does not show 8192 -> 4096: no diagnostic write, and the mount is released
+for w in "127.0.0.1:40000 8192 8192 8192" "127.0.0.1:40000 8192 4096 8192" "127.0.0.1:40000 4096 4096 4096"; do
+  wd_world; export E9P_STUB_WIRE=$w; wd_run
+  [ "$RC" != 0 ] && t_ok || t_bad "H4 wire '$w' must not exit 0"
+  has "H4 wire '$w': stopped by the gate" "ABORT: phase wdiag:" "$OUTTXT"
+  want "H4 wire '$w': no diagnostic write" "$(wseqs)" 0
+  want "H4 wire '$w': the mount was released" "$(calls ' mount -t')/$(calls '^umount ')" "1/1"
+done
+unset E9P_STUB_WIRE
 
 # ---- 4. cleanup failure turns a passing run into a failure
 reset_world; export STUB_UMOUNT_ALWAYS_FAIL=1
