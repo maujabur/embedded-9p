@@ -205,6 +205,34 @@ hasnt "J3: no control passes" "PASS  led '1'" "$OUTTXT"
 want "J3: the body stopped at the first control" "$(wseqs)" 1
 unset FK_MODE FK_HOOK_AT FK_HOOK
 
+# ---- M002-M: L1 (record composition), L2 (final integrity), state change
+# L2: the record changes in the last call, after the case was recorded; the final check
+# must compare against what was written, not only count and markers
+for how in 'cp "$OUT"/diag/002-* "$OUT"/diag/001-*' "sed -i '/DIAG v1 step=/d' \"\$OUT\"/diag/001-*" 'head -c 80 "$OUT"/diag/001-* > "$OUT/t80"; cat "$OUT/t80" > "$(ls "$OUT"/diag/001-*)"' "sed -i 's/^probe rc:   0/probe rc:   1/' \"\$OUT\"/diag/001-*" 'rm -f "$OUT"/diag/001-*' 'mv "$OUT"/diag/001-* "$OUT/x"; cp "$OUT"/diag/002-* "$(dirname "$OUT"/diag/002-*)/001-swapped.txt"'; do
+  wd_world; export FK_HOOK_AT=10 FK_HOOK=$how; wd_run
+  [ "$RC" != 0 ] && t_ok || t_bad "L2 [$how]: the run must not exit 0"
+  hasnt "L2 [$how]: no 'ten complete records verified'" "ten complete records verified" "$OUTTXT"
+  hasnt "L2 [$how]: no global success line" "RESULT: 11 passed, 0 failed" "$OUTTXT"
+  has "L2 [$how]: the final check says why" "the evidence is not complete at the end" "$OUTTXT"
+done
+unset FK_HOOK_AT FK_HOOK
+# L1: the last formatter consumes its input and fails (the auditor's injection)
+wd_world; sed() { if [[ $# == 1 && $1 == 's/^/  /' ]]; then cat >/dev/null; return 1; fi; command sed "$@"; }; export -f sed
+wd_run; export -nf sed; unset -f sed
+[ "$RC" != 0 ] && t_ok || t_bad "L1 failed formatter: the run must not exit 0"
+has "L1 failed formatter: inconclusive" "INCONCLUSIVE" "$OUTTXT"
+hasnt "L1 failed formatter: no global success line" "RESULT: 11 passed, 0 failed" "$OUTTXT"
+want "L1 failed formatter: the body stopped at the first case" "$(wseqs)" 1
+want "L1 failed formatter: no half-written record is left" "$(ls -A "$T"/out/diag 2>/dev/null | wc -l | tr -d ' ')" 0
+# state changed by the fifth call (the first LED refusal): the body stops before the next preparation, evidence kept
+wd_world; export FK_HOOK_AT=5 FK_HOOK='echo 1 > "$MNT/gpio/led"'; wd_run
+[ "$RC" != 0 ] && t_ok || t_bad "state changed by a refused write: the run must not exit 0"
+want "state change: not one diagnostic write after it" "$(wseqs)" 5
+has "state change: reported as structural" "structural failure" "$OUTTXT"
+want "state change: the five records, including the one that shows it, are kept" "$(ls "$T"/out/diag/*.txt 2>/dev/null | wc -l | tr -d ' ')" 5
+grep -q 'state of .* changed by a refused operation\|state=FAIL' "$T"/out/diag/005-*.txt && t_ok || t_bad "state change: the record of case 5 does not show it"
+unset FK_HOOK_AT FK_HOOK
+
 # H4: configuration other than the one of M002-F A stops the run before anything
 for cfg in "SERVER_ARGS=--conns 4 --waiting 1 --grace-ms 3000" "SERVER_ARGS=--msize 8192 --conns 1 --waiting 1" "SERVER_ARGS=--msize 4096 --conns 2 --waiting 1" "MSIZE=4096" "EXPECT_NEGOTIATED=8192"; do
   wd_world; ( export "${cfg?}"; E9P_STUB_PREBUILT=$PB E9P_STUB_SKIP_BODY=0 run "$SMOKE" -p wdiag; echo "$RC" > "$T/rc"; printf '%s' "$OUTTXT" > "$T/outtxt" )

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # shellcheck shell=bash
-# shellcheck disable=SC2034,SC2178,SC2128  # globals read by callers; per-line arrays
+# shellcheck disable=SC2034,SC2178,SC2128,SC2179  # globals read by callers; per-line arrays
 #
 # Oracle for negative tests (audit C10, M002-R finding R2). Source it; the
 # caller defines say(), ok() and bad() and sets:
@@ -485,34 +485,65 @@ wire_check() {
 # oracle_record DESC N0 N1 "VERDICTS" PROBE_ARGS... : returns 1 and sets REC_WHY
 #   when the record could not be written completely.
 REC_WHY=""
-record_text() { # DESC N0 N1 VERDICTS ARGS...
-  local d=$1 n0=$2 n1=$3 v=$4 i=0 p w
+# Expected-content memory (M002-M, L2): for every record that was completed, the
+# name, the case and the sha256 of the COMPLETE file, taken when it was written and
+# kept in this process. diag_verify_all compares the files against it at the end.
+declare -A REC_NAME=() REC_HASH=() REC_CASE=()
+oracle_records_reset() { DIAG_SEQ=0; REC_NAME=(); REC_HASH=(); REC_CASE=(); }
+# indent2 TEXT : TEXT with two spaces before every line, through sed. The status of
+# the filter is checked by the caller; the producer is a here-string (it cannot fail).
+indent2() { sed 's/^/  /' <<<"$1"; }
+# indent2_ref TEXT : the same, by a second, independent route (no external filter)
+indent2_ref() { local l; while IFS= read -r l; do printf '  %s\n' "$l"; done <<<"$1"; }
+# record_compose DESC N0 N1 VERDICTS ARGS... : sets REC_BODY (without the end marker).
+# Every component is checked and the pieces that matter as evidence (the probe's DIAG
+# lines and the raw server-log window) are compared with an independent derivation of
+# the same text, so that a filter that failed, or silently dropped lines, is an error
+# and not an empty section. Returns 1 and sets REC_WHY otherwise.
+REC_BODY=""
+record_compose() {
+  local d=$1 n0=$2 n1=$3 v=$4 i=0 p w out="" win win2 ind ref nl
   shift 4
-  echo "case:       $d"
-  echo "probe args: $(redact_args "$@")"
-  echo "probe rc:   ${REC_RC:-?}"
-  echo "probe out:  ${REC_OUT//$'\n'/ | }"
-  echo "probe diag: (one line per system call; ret = value returned, errno only if ret < 0)"
-  if [ -n "${REC_DIAG:-}" ]; then printf '%s\n' "$REC_DIAG" | sed 's/^/  /'; else echo "  (none)"; fi
-  echo "log window: lines $((n0 + 1))..$n1 of ${LOG:-<no log>} (complete, not shortened)"
-  if [ -n "${LOG:-}" ] && [ "$n1" -gt "$n0" ]; then
-    [ -r "$LOG" ] || return 1
-    sed -n "$((n0 + 1)),${n1}p" "$LOG" | sed 's/^/  /'
-    [ "${PIPESTATUS[0]}" = 0 ] || return 1
+  out+="case:       $d"$'\n'
+  out+="probe args: $(redact_args "$@")"$'\n'
+  out+="probe rc:   ${REC_RC:-?}"$'\n'
+  out+="probe out:  ${REC_OUT//$'\n'/ | }"$'\n'
+  out+="probe diag: (one line per system call; ret = value returned, errno only if ret < 0)"$'\n'
+  if [ -n "${REC_DIAG:-}" ]; then
+    ind=$(indent2 "$REC_DIAG") || { REC_WHY="the filter that indents the DIAG lines failed"; return 1; }
+    ref=$(indent2_ref "$REC_DIAG") || { REC_WHY="the reference formatter of the DIAG lines failed"; return 1; }
+    [ "$ind" = "$ref" ] || { REC_WHY="the DIAG lines did not reach the record intact"; return 1; }
+    out+="$ind"$'\n'
+  else
+    out+="  (none)"$'\n'
   fi
-  [ -n "${REC_WIRE:-}" ] && echo "wire:       $REC_WIRE   (what the server built as replies; not proof of delivery to the process)"
+  out+="log window: lines $((n0 + 1))..$n1 of ${LOG:-<no log>} (complete, not shortened)"$'\n'
+  if [ -n "${LOG:-}" ] && [ "$n1" -gt "$n0" ]; then
+    [ -r "$LOG" ] || { REC_WHY="the server log cannot be read to record the window"; return 1; }
+    win=$(sed -n "$((n0 + 1)),${n1}p" -- "$LOG") || { REC_WHY="reading the log window failed"; return 1; }
+    win2=$(awk -v a="$n0" -v b="$n1" 'NR > a && NR <= b' "$LOG") || { REC_WHY="re-reading the log window failed"; return 1; }
+    [ -n "$win" ] && [ "$win" = "$win2" ] || { REC_WHY="the log window is empty or differs between two readings"; return 1; }
+    nl=$(wc -l <<<"$win") || { REC_WHY="counting the window lines failed"; return 1; }
+    [ "${nl// /}" = "$((n1 - n0))" ] || { REC_WHY="the log window has ${nl// /} lines, $((n1 - n0)) expected"; return 1; }
+    ind=$(indent2 "$win") || { REC_WHY="the filter that indents the log window failed"; return 1; }
+    ref=$(indent2_ref "$win") || { REC_WHY="the reference formatter of the log window failed"; return 1; }
+    [ "$ind" = "$ref" ] || { REC_WHY="the raw exchanges did not reach the record intact"; return 1; }
+    out+="$ind"$'\n'
+  fi
+  [ -n "${REC_WIRE:-}" ] && out+="wire:       $REC_WIRE   (what the server built as replies; not proof of delivery to the process)"$'\n'
   for p in ${STATE_PATHS:-}; do
-    eval "w=\${PRE_$i-<not taken>}"; echo "state before: $p: ${w:-<not taken>}"
-    eval "w=\${POST_$i-<not taken>}"; echo "state after:  $p: ${w:-<not taken>}"
+    eval "w=\${PRE_$i-<not taken>}"; out+="state before: $p: ${w:-<not taken>}"$'\n'
+    eval "w=\${POST_$i-<not taken>}"; out+="state after:  $p: ${w:-<not taken>}"$'\n'
     i=$((i + 1))
   done
-  [ -n "${REC_EVID:-}" ] && echo "evidence:   $REC_EVID"
-  echo "verdicts:   $v"
+  [ -n "${REC_EVID:-}" ] && out+="evidence:   $REC_EVID"$'\n'
+  out+="verdicts:   $v"$'\n'
+  REC_BODY=$out
   return 0
 }
 DIAG_SEQ=0
 oracle_record() {
-  local d=$1 f tmp slug body want got
+  local d=$1 f tmp slug want got seq
   REC_WHY=""
   [ -n "${DIAG_DIR:-}" ] || return 0
   if [ ! -d "$DIAG_DIR" ] || [ -L "$DIAG_DIR" ]; then
@@ -522,23 +553,32 @@ oracle_record() {
   if [ -n "${DIAG_ID:-}" ] && [ "$(stat -c %d:%i -- "$DIAG_DIR" 2>/dev/null)" != "$DIAG_ID" ]; then
     REC_WHY="the evidence directory $DIAG_DIR is not the one that was created (identity changed)"; return 1
   fi
-  DIAG_SEQ=$((DIAG_SEQ + 1))
+  DIAG_SEQ=$((DIAG_SEQ + 1)); seq=$DIAG_SEQ
   slug=$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '_' | cut -c1-40)
-  f=$(printf '%s/%03d-%s.txt' "$DIAG_DIR" "$DIAG_SEQ" "$slug")
-  tmp=$(printf '%s/.%03d.tmp' "$DIAG_DIR" "$DIAG_SEQ")
-  body=$(record_text "$@"; echo "end-of-record") || { REC_WHY="the record text could not be composed"; return 1; }
-  if ! printf '%s\n' "$body" 2>/dev/null > "$tmp"; then REC_WHY="writing $tmp failed"; rm -f -- "$tmp"; return 1; fi
-  want=$(printf '%s\n' "$body" | sha256sum | cut -d' ' -f1)
-  got=$(sha256sum -- "$tmp" 2>/dev/null | cut -d' ' -f1)
+  f=$(printf '%s/%03d-%s.txt' "$DIAG_DIR" "$seq" "$slug")
+  tmp=$(printf '%s/.%03d.tmp' "$DIAG_DIR" "$seq")
+  record_compose "$@" || return 1
+  # the end marker is added only after a successful composition
+  REC_BODY+="end-of-record"$'\n'
+  if ! printf '%s' "$REC_BODY" 2>/dev/null > "$tmp"; then REC_WHY="writing $tmp failed"; rm -f -- "$tmp"; return 1; fi
+  want=$(sha256sum <<<"${REC_BODY%$'\n'}") || { REC_WHY="hashing the composed record failed"; rm -f -- "$tmp"; return 1; }
+  got=$(sha256sum -- "$tmp" 2>/dev/null) || { REC_WHY="hashing the written record failed"; rm -f -- "$tmp"; return 1; }
+  want=${want%% *}; got=${got%% *}
   if [ -z "$got" ] || [ "$got" != "$want" ]; then REC_WHY="the record written to $tmp does not read back intact"; rm -f -- "$tmp"; return 1; fi
   if ! mv -f -- "$tmp" "$f" 2>/dev/null; then REC_WHY="completing the record $f failed"; rm -f -- "$tmp"; return 1; fi
   if [ "$(tail -n 1 -- "$f" 2>/dev/null)" != "end-of-record" ]; then REC_WHY="the completed record $f is not readable"; return 1; fi
+  got=$(sha256sum -- "$f" 2>/dev/null) || { REC_WHY="hashing the completed record $f failed"; return 1; }
+  got=${got%% *}
+  [ "$got" = "$want" ] || { REC_WHY="the completed record $f is not the composed one"; return 1; }
+  # remembered NOW, in this process: the final check compares the files with these
+  REC_NAME[$seq]=$f; REC_HASH[$seq]=$got; REC_CASE[$seq]=$d
   return 0
 }
 # diag_verify_all N : the evidence directory holds exactly N complete records,
-# numbered 001..N, in the directory that was created, and nothing else.
+# numbered 001..N, in the directory that was created, nothing else, and every file
+# is the one written (name, case and sha256 remembered when it was completed).
 diag_verify_all() {
-  local n=$1 i f c=0 e names
+  local n=$1 i f c=0 e names h seen=""
   REC_WHY=""
   if [ -z "${DIAG_DIR:-}" ] || [ ! -d "$DIAG_DIR" ] || [ -L "$DIAG_DIR" ]; then REC_WHY="the evidence directory is gone"; return 1; fi
   if [ -n "${DIAG_ID:-}" ] && [ "$(stat -c %d:%i -- "$DIAG_DIR" 2>/dev/null)" != "$DIAG_ID" ]; then
@@ -549,12 +589,20 @@ diag_verify_all() {
     c=$((c + 1))
   done <<<"$names"
   if [ "$c" != "$n" ]; then REC_WHY="the evidence directory holds $c entries, $n records expected: $(printf '%s' "$names" | tr '\n' ' ')"; return 1; fi
+  if [ "${#REC_NAME[@]}" != "$n" ]; then REC_WHY="${#REC_NAME[@]} records were completed in this run, $n expected"; return 1; fi
   for ((i = 1; i <= n; i++)); do
-    f=$(compgen -G "$DIAG_DIR/$(printf '%03d' "$i")-*.txt" | head -n 1)
-    [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || { REC_WHY="record $(printf '%03d' "$i") is missing"; return 1; }
+    f=${REC_NAME[$i]:-}
+    [ -n "$f" ] || { REC_WHY="record $(printf '%03d' "$i") was never completed"; return 1; }
+    [ "$(dirname -- "$f")" = "$DIAG_DIR" ] || { REC_WHY="record $f is outside the evidence directory"; return 1; }
+    [ -f "$f" ] && [ ! -L "$f" ] || { REC_WHY="record $f is missing or is not a regular file"; return 1; }
     [ "$(tail -n 1 -- "$f" 2>/dev/null)" = "end-of-record" ] || { REC_WHY="record $f is incomplete (no end marker)"; return 1; }
+    h=$(sha256sum -- "$f" 2>/dev/null) || { REC_WHY="cannot hash record $f"; return 1; }
+    h=${h%% *}
+    [ "$h" = "${REC_HASH[$i]:-x}" ] || { REC_WHY="record $f (case '${REC_CASE[$i]}') is not what was written: its sha256 differs from the one remembered when it was completed"; return 1; }
     grep -q '^case: ' "$f" && grep -q '^verdicts: ' "$f" && grep -q '^probe diag: ' "$f" || { REC_WHY="record $f lacks its case, diagnostic or verdict lines"; return 1; }
     grep -q '^evidence:   complete and consistent$' "$f" || { REC_WHY="record $f does not carry complete, consistent evidence"; return 1; }
+    case "$seen" in *"|${REC_CASE[$i]}|"*) REC_WHY="two records carry the same case '${REC_CASE[$i]}': ten distinct cases are required"; return 1;; esac
+    seen="$seen|${REC_CASE[$i]}|"
   done
   return 0
 }
@@ -684,6 +732,7 @@ oracle_run() {
         eval "v=\$PRE_$i; w=\$POST_$i"
         if [ "$v" != "$w" ]; then
           sv=FAIL; sw="${sw:+$sw; }state of $p changed by a refused operation: $v -> $w"
+          struct_why="the state of $p changed unexpectedly: $v -> $w"
         fi
         i=$((i + 1))
       done
@@ -696,7 +745,9 @@ oracle_run() {
       if ! oracle_trust; then sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"
       elif ! ctl_run "${post[@]}"; then
         if [ "$TRUST_LOST" = 1 ]; then sv=SKIPPED; sw="${sw:+$sw; }not safe to touch the mount again ($TRUST_WHY)"
-        else sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"; [ "$CTL_STRUCT" = 1 ] && struct_why="the state could not be read afterwards: $ORACLE_WHY"; fi
+        else sv=FAIL; sw="${sw:+$sw; }after the refusal: $ORACLE_WHY"
+             if [ "$CTL_STRUCT" = 1 ]; then struct_why="the state could not be read afterwards: $ORACLE_WHY"
+             else struct_why="the state is not what it was before the refused operation: $ORACLE_WHY"; fi; fi
       fi
     fi
     for p in ${ABSENT_PATHS:-}; do
@@ -705,6 +756,7 @@ oracle_run() {
       run_probe "${BOUND:-15}" stat "$p"; arc=$RUN_RC; aout=$RUN_OUT
       if [ "$arc" != 1 ] || [ "$aout" != "RESULT v1 status=err stage=stat errno=ENOENT" ]; then
         sv=FAIL; sw="${sw:+$sw; }$p should not exist after the refusal (probe: rc=$arc $aout)"
+        struct_why="$p exists after a refused creation"
       fi
     done
     # Judged LAST, after every read above: lines those reads wrote lie beyond

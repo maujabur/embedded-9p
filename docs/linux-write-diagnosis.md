@@ -143,6 +143,35 @@ contiguous and within 4072 bytes; the clunk comes after the last fragment; Ropen
 is 24 bytes, Rwrite 11, Rclunk 7. Anything else is reported as FAIL or
 INCONCLUSIVE, never as a pass.
 
+## Corrections of M002-M (audit M002-L)
+
+* **L1, composition of a record.** A record is composed in memory, each component
+  checked on its own (no pipeline whose first stage hides the failure of the last):
+  the window is read twice by different tools and the two readings must agree and
+  have `n1 - n0` lines; the DIAG block and the window are indented by a filter and
+  by an independent shell loop and the two results must be identical, so a filter
+  that consumed its input and failed, or exited 0 having dropped lines, is an
+  error and not an empty section. The `end-of-record` marker is appended only
+  after a successful composition. The record is written to a temporary file, read
+  back by hash, renamed, and hashed again; any failure is INCONCLUSIVE, no file is
+  left, and the body ends before the next preparation.
+* **L2, final integrity.** For every completed record the process remembers, in
+  memory and at the moment it was completed, the name, the case and the sha256 of
+  the whole file. `diag_verify_all` compares the ten files with those references
+  (and keeps the checks of directory identity, entry count, regular files, no
+  links, ten distinct cases) before any positive result. A record replaced by
+  another's content, stripped of its DIAG lines, truncated, edited, removed or
+  swapped no longer verifies. The references are not computed at the end: that
+  would certify content that was already wrong.
+* **State change.** In phase wdiag an unexpected change of state (the sampled
+  before/after difference, the post-condition command that reads something
+  different, a path that exists after a refused creation) is structural: the record
+  is written first, then the body ends before the next preparation. An isolated
+  divergence of the client or of the server's answer with an intact state still
+  does not stop the run.
+* The self-test pair `h0`/`h0b` no longer depends on the random first byte of the
+  reference: the 1-byte control uses a letter that differs from it.
+
 Limits that remain. The path checks (identity, descendants) have an unavoidable
 gap between the query and the use, so the bench must be exclusive; the oracle
 makes the gap as short as it can. The `fsync` pairs are not repeated in reverse

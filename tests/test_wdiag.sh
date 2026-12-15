@@ -53,7 +53,7 @@ head -c 16384 /dev/urandom > "$T/ref"; REF_SHA=$(sha256sum "$T/ref" | cut -d' ' 
 world() { # fresh mount directory, log, call list
   rm -rf "$M" "$FK_CALLS" "$FK_CALLS.ids"; mkdir -p "$M/gpio"; echo 0 > "$M/gpio/led"; cp "$T/ref" "$M/scratch"
   printf '[1.000] admit  %s\n[1.001]   %s Tversion msize=8192 -> Rversion msize=4096\n' "$PEER" "$PEER" > "$LOG"
-  : > "$FK_CALLS"; DIAG_DIR=$T/diag; rm -rf "$DIAG_DIR"; mkdir -p "$DIAG_DIR"; DIAG_SEQ=0
+  : > "$FK_CALLS"; DIAG_DIR=$T/diag; rm -rf "$DIAG_DIR"; mkdir -p "$DIAG_DIR"; oracle_records_reset
   unset FK_MODE FK_HOOK_AT FK_HOOK
 }
 PROBE=$FK; ALIVE=""; SAFE=""; STATE_PATHS=""; ABSENT_PATHS=""
@@ -73,11 +73,30 @@ refuse_led() { # DESC DATA
 }
 
 # ================== harness sanity: the faithful fake kernel passes everything
-world
-run ctl_scratch "h0 control 1 byte" 0 1 A
-verdict ok "harness: a faithful control passes with all four verdicts" "client=PASS protocol=PASS state=PASS evidence=OK"
-run ctl_scratch "h0b control 4072 + fsync" 0 4072 C fsync
-verdict bad "harness: the second control starts from the first one's leftovers" "precondition"
+# The pair h0/h0b must not depend on the random reference (audit M002-L): the 1-byte
+# control writes a letter chosen to DIFFER from the reference byte, so the scratch
+# is always changed and the second control, which assumes the untouched reference,
+# is always refused at its precondition. Proven for references that start with A,
+# with B (the audit's two cases) and for the random one.
+use_ref() { cp "$1" "$T/ref"; REF_SHA=$(sha256sum "$T/ref" | cut -d' ' -f1); }
+cp "$T/ref" "$T/ref.random"
+for first in A B random; do
+  case $first in
+    random) use_ref "$T/ref.random";;
+    *) { printf '%s' "$first"; head -c 16383 /dev/zero; } > "$T/ref.$first"; use_ref "$T/ref.$first";;
+  esac
+  world; F1=$(pick_fill "$T/ref" 0 1 "")
+  run ctl_scratch "h0 control 1 byte ($first)" 0 1 "$F1"
+  verdict ok "harness ($first): a faithful control passes with all four verdicts (fill $F1)" "client=PASS protocol=PASS state=PASS evidence=OK"
+  run ctl_scratch "h0b control 4072 + fsync ($first)" 0 4072 C fsync
+  verdict bad "harness ($first): the second control starts from the first one's leftovers" "precondition"
+done
+use_ref "$T/ref.random"
+# the letter that used to be fixed really can equal the reference: then nothing changes (this is why it was fragile)
+world; use_ref "$T/ref.A"; world
+want "harness: with a reference starting with A the old fixed fill A changes nothing" "$(overlay_sha "$T/ref" 0 1 A)" "$REF_SHA"
+want "harness: pick_fill never returns the reference letter" "$(pick_fill "$T/ref" 0 1 "")" "B"
+use_ref "$T/ref.random"
 world; run ctl_scratch "h0c control 4072" 0 4072 B; verdict ok "harness: 4072 bytes, one segment" "seg1: fid=[0-9]+ off=0 count=4072 ok rcount=4072"
 world; run ctl_scratch "h0d control 4096 (4072 + 24)" 0 4096 D
 verdict ok "H3 fragmentation: 4072 + 24 accepted as two contiguous segments" "seg1: fid=[0-9]+ off=0 count=4072 ok rcount=4072; seg2: fid=[0-9]+ off=4072 count=24 ok rcount=24"
@@ -417,6 +436,109 @@ E9P_PROBE_DIAG=$T/dg0 "$REAL" wseq "$T/tgt" wronly 0 @5 >/dev/null 2>&1; want "J
 : > "$T/tgt"; : > "$T/dg"; E9P_PROBE_DIAG=$T/dg "$REAL" wseq "$T/tgt" wronly 100 @10:Z > "$T/o"
 want "H2: real probe, @10:Z at 100" "$(wc -c < "$T/tgt" | tr -d ' ')/$(sed -n 's/.*step=pwrite.*\(off=[0-9]* want=[0-9]*\)/\1/p' "$T/dg")" "110/off=100 want=10"
 want "H2: fill character" "$(tail -c 10 "$T/tgt")" "ZZZZZZZZZZ"
+
+# ================== L1: composition of a record (audit M002-L)
+# the auditor's injection: a filter that consumed its input and failed
+failing_indent() { sed() { if [[ $# == 1 && $1 == 's/^/  /' ]]; then cat >/dev/null; return 1; fi; command sed "$@"; }; }
+world; failing_indent; run refuse_scratch "L1 indent filter fails after consuming" 16384 4096; unset -f sed
+verdict bad "L1: a failed indentation filter is inconclusive and ends the body" "INCONCLUSIVE.*(filter that indents|could not be completed)"
+want "L1: the hook fired once" "$HOOK_N/$EVIDENCE_BROKEN" "1/1"
+want "L1: no record file, no temporary" "$(ls -A "$DIAG_DIR" | wc -l | tr -d ' ')" 0
+# a filter that succeeds but drops the lines
+dropping_indent() { sed() { if [[ $# == 1 && $1 == 's/^/  /' ]]; then cat >/dev/null; echo "  only one"; return 0; fi; command sed "$@"; }; }
+world; dropping_indent; run refuse_scratch "L1 indent filter drops lines" 16384 4096; unset -f sed
+verdict bad "L1: lines that did not reach the record intact (filter status 0)" "INCONCLUSIVE.*did not reach the record intact"
+want "L1: nothing written" "$(ls -A "$DIAG_DIR" | wc -l | tr -d ' ')" 0
+# the same two failures, but ONLY for one section at a time (so that neither check can hide behind the other)
+sel_indent() { # MARK MODE(fail|drop)
+  eval "sed() { if [[ \$# == 1 && \$1 == 's/^/  /' ]]; then local in; in=\$(cat); if [[ \$in == *'$1'* ]]; then $( [ "$2" = fail ] && echo 'return 1' || echo 'echo "  only one"; return 0' ); fi; printf '%s\\n' \"\$in\" | command sed 's/^/  /'; return \${PIPESTATUS[1]}; fi; command sed \"\$@\"; }"
+}
+for mark in 'DIAG v1' 'T118'; do for mode in fail drop; do
+  world; sel_indent "$mark" "$mode"; run refuse_scratch "L1 only '$mark' section ($mode)" 16384 4096; unset -f sed
+  verdict bad "L1: a $mode of the '$mark' section alone is inconclusive" "INCONCLUSIVE.*(filter that indents|did not reach the record intact)"
+  want "L1 ($mark/$mode): nothing written" "$(ls -A "$DIAG_DIR" | wc -l | tr -d ' ')" 0
+done; done
+# corruption of the COMPLETED file between the rename and the last hash
+world; sha256sum() { if [ "${1:-}" = -- ] && [[ ${2:-} == */[0-9][0-9][0-9]-*.txt ]]; then echo X >> "$2"; fi; command sha256sum "$@"; }
+run refuse_scratch "L1 corrupt after the rename" 16384 4096; unset -f sha256sum
+verdict bad "L1: the completed file is hashed against the composed record" "INCONCLUSIVE.*not the composed one"
+# the window reader fails (either side of the pipeline that used to be there)
+world; sed() { if [[ $1 == -n ]]; then cat >/dev/null; return 1; fi; command sed "$@"; }
+run ctl_scratch "L1 window read fails" 0 1 "$(pick_fill "$T/ref" 0 1 "")"; unset -f sed
+verdict bad "L1: a failed window read is inconclusive" "INCONCLUSIVE"
+world; awk() { return 1; }
+run refuse_scratch "L1 second window reader fails" 16384 4096; unset -f awk
+verdict bad "L1: the independent re-read of the window must succeed" "INCONCLUSIVE.*re-reading the log window failed"
+# a log that disappears before the record is composed
+world; REC_RC=0; REC_OUT=x; REC_DIAG=""; REC_EVID=""; REC_WIRE=""
+SAVELOG=$LOG; LOG=$T/no-such-log; oracle_record "L1 log gone" 1 3 "v" wseq "$M/scratch" wronly 0 @1; rc=$?; LOG=$SAVELOG
+want "L1: an unreadable log for a non-empty window fails the record" "$rc/$(ls -A "$DIAG_DIR" | wc -l | tr -d ' ')" "1/0"
+# the marker comes last and only after a good composition: every completed record ends with it, exactly once
+world; run refuse_scratch "L1 marker" 16384 4096
+want "L1: exactly one end marker, last" "$(grep -c '^end-of-record$' "$DIAG_DIR"/001-*.txt)/$(tail -n 1 "$DIAG_DIR"/001-*.txt)" "1/end-of-record"
+# DIAG lines and raw exchanges are in the record, intact
+grep -qF '  DIAG v1 step=pwrite ret=-1 errno=ENOSPC off=16384 want=4096' "$DIAG_DIR"/001-*.txt && t_ok || t_bad "L1: the DIAG lines are not in the record"
+grep -qE '^  \[[0-9.]+\]   127.0.0.1:40000 T118 -> Rerror "No space left on device" \[tag=[0-9]+ fid=[0-9]+ off=16384 count=4072\]$' "$DIAG_DIR"/001-*.txt && t_ok || t_bad "L1: the raw exchange is not in the record"
+# readback by hash: corrupt the temporary file at the moment of the first hash (stdin) ...
+world; sha256sum() { if [ $# -eq 0 ]; then local t; for t in "$DIAG_DIR"/.*.tmp; do [ -f "$t" ] && echo X >> "$t"; done; fi; command sha256sum "$@"; }
+run refuse_scratch "L1 corrupt at first hash" 16384 4096; unset -f sha256sum
+verdict bad "L1: corruption of the temporary file is caught by the read-back" "INCONCLUSIVE.*does not read back intact"
+want "L1: the corrupt temporary is removed" "$(ls -A "$DIAG_DIR" | wc -l | tr -d ' ')" 0
+# ... and at the second hash (the file's own)
+world; sha256sum() { if [ "${1:-}" = -- ] && [[ ${2:-} == *.tmp ]]; then echo X >> "$2"; fi; command sha256sum "$@"; }
+run refuse_scratch "L1 corrupt at second hash" 16384 4096; unset -f sha256sum
+verdict bad "L1: corruption before the file's own hash is caught too" "INCONCLUSIVE.*does not read back intact"
+
+# ================== L2: the final check against what was written
+three() { world; DIAG_ID=$(stat -c %d:%i "$DIAG_DIR"); DIAG_REQUIRED=1; for i in 1 2 3; do run refuse_scratch "L2 rec $i" 16384 4096; done; }
+three; diag_verify_all 3 && t_ok || t_bad "L2: three untouched records verify: $REC_WHY"
+want "L2: names, hashes and cases are remembered per sequence" "${#REC_NAME[@]}/${#REC_HASH[@]}/${REC_CASE[2]}" "3/3/L2 rec 2"
+for how in copy-over strip-diag truncate corrupt remove swap-names; do
+  three
+  f1=$(ls "$DIAG_DIR"/001-*.txt); f2=$(ls "$DIAG_DIR"/002-*.txt)
+  case $how in
+    copy-over)  cp "$f2" "$f1";;
+    strip-diag) sed -i '/DIAG v1 step=/d' "$f1";;
+    truncate)   head -c 80 "$f1" > "$T/trunc" && cp "$T/trunc" "$f1";;
+    corrupt)    sed -i 's/^probe rc:   1/probe rc:   0/' "$f1";;
+    remove)     rm -f "$f1";;
+    swap-names) mv "$f1" "$T/x1"; mv "$f2" "$f1"; mv "$T/x1" "$f2";;
+  esac
+  if diag_verify_all 3; then t_bad "L2 $how: the final check certified a changed record"; else t_ok; fi
+done
+# the reasons are specific
+three; f1=$(ls "$DIAG_DIR"/001-*.txt); cp "$(ls "$DIAG_DIR"/002-*.txt)" "$f1"; diag_verify_all 3
+[[ $REC_WHY == *"sha256 differs"* ]] && t_ok || t_bad "L2: copy-over reason: $REC_WHY"
+# the file that still has all its lines but another content (no marker or header is missing)
+three; f1=$(ls "$DIAG_DIR"/001-*.txt); sed -i 's/ENOSPC/EIO   /' "$f1"; diag_verify_all 3 && t_bad "L2: an edited errno must not verify" || t_ok
+# a record replaced by a hard link / symlink to another
+three; f1=$(ls "$DIAG_DIR"/001-*.txt); cp "$f1" "$T/keep1"; rm -f "$f1"; ln -s "$(ls "$DIAG_DIR"/002-*.txt)" "$f1"; diag_verify_all 3 && t_bad "L2: a symlink in place of a record must not verify" || t_ok
+# two records for the same case are not ten distinct cases
+world; DIAG_ID=$(stat -c %d:%i "$DIAG_DIR"); run refuse_scratch "L2 same case" 16384 4096; run refuse_scratch "L2 same case" 16384 4096
+diag_verify_all 2 && t_bad "L2: two records of one case must not verify as two cases" || { [[ $REC_WHY == *"same case"* ]] && t_ok || t_bad "L2: same-case reason: $REC_WHY"; }
+# nothing was remembered: a directory full of plausible files is not evidence
+three; oracle_records_reset; diag_verify_all 3 && t_bad "L2: files without remembered hashes must not verify" || t_ok
+DIAG_REQUIRED=0; DIAG_ID=""
+
+# ================== state change stops the body (audit M002-L); client divergence does not
+world; export FK_HOOK_AT=1 FK_HOOK="echo 1 > '$M/gpio/led'"
+ORACLE_STRICT=1 run refuse_led "L3 state changed by the refused write" $'2\n'
+verdict bad "L3: a changed state is reported" "state=FAIL.*changed"
+want "L3: strict mode stops the body before the next preparation" "$HOOK_N" 1
+want "L3: the evidence of the change is kept (record written)" "$(ls "$DIAG_DIR"/*.txt | wc -l | tr -d ' ')" 1
+grep -q 'state after:  .*size=' "$DIAG_DIR"/001-*.txt && t_ok || t_bad "L3: the record lacks the state after"
+# the same, detected only by the before/after sample (no CTL_POST command)
+world; export FK_HOOK_AT=1 FK_HOOK="echo 1 > '$M/gpio/led'"
+ORACLE_STRICT=1 STATE_PATHS="$M/gpio/led" run expect_errno "L3 sampled change" write EIO "118:Invalid argument" wseq "$M/gpio/led" wronly,trunc - $'2\n'
+verdict bad "L3: the sampled before/after difference is reported" "state=FAIL.*changed"
+want "L3: ... and stops the body in strict mode" "$HOOK_N" 1
+world; export FK_HOOK_AT=1 FK_HOOK="echo 1 > '$M/gpio/led'"; ORACLE_STRICT=0 run refuse_led "L3 lenient" $'2\n'
+want "L3: outside the strict phase nothing stops" "$HOOK_N" 0
+unset FK_HOOK_AT FK_HOOK
+world; export FK_MODE=zero; ORACLE_STRICT=1 run refuse_scratch "L3 isolated client divergence" 16384 4096
+verdict bad "L3: zero bytes with sound state and protocol is a diagnostic result" "client=FAIL protocol=PASS state=PASS"
+want "L3: ... and does NOT stop the body" "$HOOK_N" 0
+unset FK_MODE
 
 # ================== H4: configuration of M002-F A
 sc() { wdiag_static_check "$@" && echo yes || echo "no: $WD_WHY"; }
