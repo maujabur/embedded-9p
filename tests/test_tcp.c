@@ -1365,8 +1365,11 @@ static int log_has(const char *needle)
 {
     char line[512];
     rewind(idlog);
+    /* (strstr): call the function, not the macro. glibc 2.43+ defines
+     * strstr as a _Generic const-preserving macro, which clang rejects in
+     * -std=c99 -pedantic -Werror (-Wc11-extensions). */
     while (fgets(line, sizeof line, idlog))
-        if (strstr(line, needle))
+        if ((strstr)(line, needle))
             return 1;
     fseek(idlog, 0, SEEK_END);
     return 0;
