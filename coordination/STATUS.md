@@ -5,3 +5,5 @@ Active parallel dispatches: [M002-E](missions/20261214_005_M002E-test-guards.md)
 
 ## Update — 2026-12-15 UTC
 M002-F technically released under D007 at 65fa7619a1a0762ae2026511ecf674bb5c1cee83; awaiting explicit 00i authorization for server Linux validation. No privileged execution yet. M003-B corrective work remains separate, no physical release.
+
+00i explicitly authorized D007 scope. [Linux validation mission](missions/20261215_005_M002F-linux-validation.md) released for Codex; execution and results pending.
