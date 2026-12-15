@@ -32,6 +32,7 @@ embedded/
     tools/build.sh         private, verified, new-directory build, then freeze
     tools/freeze.sh        frozen images + manifest (the thing that gets flashed)
     tools/flash.sh         flashes the frozen images only; dry run by default
+    tools/clean.sh         deletes one build.sh directory, frozen files included
     tools/test_tools.sh    freeze/flash tests with a fake build and fake esptool
     tools/test_config.sh   credential add/change/remove tests (needs an SDK)
 ```

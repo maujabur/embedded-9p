@@ -25,8 +25,8 @@ for p in "$here"/*.patch; do
     what=$(sed -n 's/^# mutant: //p' "$p" | head -1)
     suite=$(sed -n 's/^# test: *//p' "$p" | head -1)
     rm -rf "$tmp/t"; mkdir "$tmp/t"
-    ( cd "$repo" && tar cf - --exclude='./embedded/build' --exclude='./embedded/esp32/build*' \
-        --exclude='./embedded/esp32/builds' --exclude=.git include src examples Makefile embedded ) | tar xf - -C "$tmp/t"
+    ( cd "$repo" && tar cf - --exclude='embedded/build' --exclude='embedded/esp32/build*' \
+        --exclude='embedded/esp32/builds' --exclude=.git include src examples Makefile embedded ) | tar xf - -C "$tmp/t"
     if ! ( cd "$tmp/t" && git apply --whitespace=nowarn "$p" ) 2>"$tmp/err"; then
         echo "BROKEN   $name: does not apply ($(head -1 "$tmp/err"))"; broken=$((broken+1)); continue
     fi

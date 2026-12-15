@@ -119,5 +119,15 @@ expect_fail "not a device" "not a character device" "$here/flash.sh" --manifest 
 # nothing printed a secret-looking value: manifests carry only presence flags
 ! grep -qi 'ssid=\|password=' "$m" "$t/b2/frozen/manifest.txt" && ok || bad "manifest has credential keys"
 
+# clean.sh removes a frozen build directory, and only such a directory
+mkdir "$t/root"; bd="$t/root/5.5.6-20261215T000000Z-1-2"; mkbuild "$bd"
+"$here/freeze.sh" "$bd" >/dev/null 2>&1
+expect_ok "clean frozen build" "$here/clean.sh" "$bd"
+[ ! -e "$bd" ] && ok || bad "build directory still exists"
+mkdir "$t/root/other"; touch "$t/root/other/e9p_inputs.sha256"
+expect_fail "clean wrong name" "not a build.sh directory name" "$here/clean.sh" "$t/root/other"
+mkdir "$t/root/5.5.6-20261215T000000Z-3-4"
+expect_fail "clean no record" "no input record" "$here/clean.sh" "$t/root/5.5.6-20261215T000000Z-3-4"
+
 echo "test_tools: $((n-fails))/$n checks passed"
 [ "$fails" -eq 0 ]
