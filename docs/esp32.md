@@ -21,10 +21,12 @@ embedded/
                            (engine + board over real loopback TCP), test_smoke.sh
   tests/mutants/           mutation check: *.patch + run.sh (bash, git, make, cc)
   tools/smoke9p.sh         unprivileged 9P smoke: walk/open/read/stat, validated
+  board/e9p_ws2812.{h,c}   WS2812 policy: pin list, order, cap, spacing (portable)
   Makefile                 make -C embedded test [SAN=1] [CC=clang-19]
   esp32/                   ESP-IDF project (idf.py)
     components/e9p/        wraps src/e9p_{codec,core}.c + net + board, unchanged
     components/e9p_esp/    lwIP adapter, one static task, Kconfig
+    components/e9p_led/    onboard WS2812 over RMT (the transmission only), Kconfig
     main/                  Wi-Fi station + wiring of the board provider
     sdkconfig.defaults     build defaults (no credentials)
     sdkconfig.diag         optional overlay: per-task CPU run-time counters
@@ -203,33 +205,96 @@ free its only slot by itself.
   provider callbacks are non-blocking by contract. The watchdog action
   (panic or log) is the SDK default, **unverified** on the board.
 
-## 6. Logical provider
+## 6. Logical provider and the LED
 
 Tree: `/version`, `/status`, `/gpio/led`, `/gpio/led_requested`,
-`/gpio/button`. No GPIO number appears anywhere.
+`/gpio/led_applied`, `/gpio/button`. No GPIO number appears in the provider.
 
-* `led` write `0`, `1`, optionally followed by `\n`: anything else is
-  `Rerror` and changes nothing. The write only records the request and
-  returns; it never touches hardware.
-* `led` read returns what the board port last **observed** (`0`, `1` or `?`).
-  `led_requested` returns the last accepted request. They differ until the
-  port confirms, and forever if it refuses or ignores the command. The
-  status line carries both and the number of refusals (`ap_rej`).
+**Three LED layers, never merged** (AGENTS.md: accepted is not executed):
+
+| File | Layer | Meaning | Set by |
+|---|---|---|---|
+| `led_requested` | requested | the last accepted 9P write | the provider, in the write callback; touches nothing |
+| `led_applied` | applied | the board port took the command and **finished applying it**. For the WS2812 port: the RMT transmission completed. "Sent", not "lit". `?` before the first application and after a failed one (the output may be in any state) | `e9p_board_poll()`, from the port's `apply_led` |
+| `led` | confirmed | what an **independent** physical measurement reports. `?` when there is none | `e9p_board_poll()`, from the port's `confirm_led` |
+
+The 9P-visible meaning of `led` read changed in M003-C: it used to be the
+"observed" state of the simulation, and it is now the confirmed state. On the
+onboard WS2812 there is no read-back and no sensor, so **`led` is `?` forever**
+there. A completed transmission is not optical confirmation, and nothing in the
+code turns one into the other: the WS2812 port has `confirm_led = NULL`, and
+a confirmation is never read in the same poll that applied a command. Requests
+queued, applied, refused, retried and failed are all visible:
+
+* `led` write `0`, `1`, optionally followed by `\n`: anything else is `Rerror`
+  and changes nothing. The write only records the request.
 * `e9p_board_poll()` runs on the server task after each engine step, outside
-  any 9P callback. It hands the request to the port and refreshes the
-  observed state. A refused command is counted and is not retried silently.
-* The only port is a simulation (`e9p_board_sim`): the "LED" follows the
-  command, the "button" is a variable. It makes the observed value lag the
-  request by one poll, so the distinction is exercised. A real port needs a
-  verified pinout and approval (AGENTS.md).
-* States and `status` have fixed width (2 and 80 bytes), so `stat` length and
-  `read` agree (semantics.md, "Resource kinds and length"). `version` is
-  finite text of exact length. `led` is `E9P_NF_CMD` (truncate to 0 is a
-  no-op); read-only files refuse truncation.
+  any 9P callback. The port's answer is one of: applied (`APPLY_OK`); not now,
+  rate limit (`APPLY_RETRY`: stays pending, not counted); refused before
+  touching the output (`APPLY_REFUSED`: counted in `ap_rej`, applied layer
+  unchanged, not retried); tried and failed (`APPLY_FAILED`: counted, applied
+  becomes `?`, not retried silently).
+* The status line carries all three layers: `led_req= led_app= led_cnf=` plus
+  `ap_rej`. A disagreement between applied and confirmed (a stuck output seen by
+  a sensor) is visible side by side.
+* States and `status` have fixed width (2 and 90 bytes), so `stat` length and
+  `read` agree (semantics.md, "Resource kinds and length"). `version` is finite
+  text of exact length. `led` is `E9P_NF_CMD` (truncate to 0 is a no-op);
+  read-only files refuse truncation, `led_applied` and `led_requested` are 0444.
+* The simulation port (`e9p_board_sim`, used when `CONFIG_E9P_LED_ENABLE` is
+  off and by the host tests) can model a sensor, refusals, failures, a stuck
+  output and a busy port. Its "applied" is simulated.
 
-Host tests: `embedded/tests/test_board.c` (request vs observed, interlock
-refusal, stuck output, invalid writes, fixed widths, sanitised version text,
-permissions, offsets).
+### Onboard WS2812 (M003-C)
+
+`embedded/board/e9p_ws2812.{h,c}` holds the portable policy; component
+`embedded/esp32/components/e9p_led` supplies the RMT transmission. Reference
+for the bench unit: Waveshare ESP32-S3-Zero, WS2812 on **GPIO21**
+([vendor page](https://www.waveshare.com/wiki/ESP32-S3-Zero)), the board
+having been identified by 00i. That is a reference, **unverified on the unit**
+until the first physical run. Everything below is Kconfig ("Embedded 9P onboard
+LED"), not code:
+
+| Setting | Default | Notes |
+|---|---|---|
+| `E9P_LED_ENABLE` | y | off = simulation port |
+| `E9P_LED_GPIO` | 21 | runtime pin policy below |
+| `E9P_LED_ORDER_*` | GRB | GRB, RGB, RBG, GBR, BRG, BGR |
+| `E9P_LED_ON_R/G/B` | 255, 255, 255 | the colour of logical "on" before the cap |
+| `E9P_LED_BRIGHTNESS_CAP` | 16 | ceiling for every channel; 0 refuses every "on" |
+| `E9P_LED_MIN_INTERVAL_MS` | 20 | between frames; never below 1 ms in code |
+| `E9P_LED_TX_TIMEOUT_MS` | 20 | bounds one transmission (a frame takes about 40 us) |
+
+Interlocks, all in the portable code and tested on the host:
+
+* **Pin policy**: allowed 1, 2, 4..18, 21, 38..42, 47, 48. Refused: 0 (BOOT),
+  3, 45, 46 (strapping), 19 and 20 (USB, the console and flashing path),
+  22..25 (not on the chip), 26..32 (in-package flash and PSRAM), 33..37
+  (PSRAM, reserved), 43 and 44 (UART0), and anything outside 0..48. A refused
+  pin is logged once at start and every request is refused (counted); the pin
+  is never driven.
+* The pin and the RMT channel are **not touched until the first request**:
+  booting the image drives nothing.
+* Brightness cap, frame spacing (which also guarantees the reset time: 50 us
+  to 280 us depending on the datasheet revision) and a bounded transmission.
+* Timing: RMT at 10 MHz, 0.4/0.8 us and 0.8/0.4 us per bit, line idle low. These
+  are the nominal WS2812B values as I know them; the datasheet could not be read
+  here (the linked file is a PDF) and the part on the board is unconfirmed. The
+  first physical run is the check.
+
+No dependency was added: `esp_driver_rmt` is part of both SDKs, and the API
+used (`rmt_new_tx_channel`, `rmt_new_bytes_encoder`, `rmt_transmit`,
+`rmt_tx_wait_all_done`) is the same in 5.5.6 and 6.0.2 (checked by building
+both). A later independent confirmation (light sensor, camera, attested
+observation) plugs in as `confirm_led` of another port, without touching the
+provider: see the proposal in `coordination/proposals/`.
+
+Host tests: `embedded/tests/test_board.c` (the three layers with and without a
+sensor, refusal vs failure vs retry, stuck output, invalid writes, fixed
+widths, sanitised version text, permissions, offsets) and
+`embedded/tests/test_ws2812.c` (pin policy for every pin 0..48, frames for the
+six orders, cap as a ceiling for every value, spacing and its floor, failed
+frames, a stepped-back clock, and the whole path through the board).
 
 ## 7. Security
 
@@ -300,7 +365,7 @@ make -C embedded CFLAGS="-O2 -g -m32" test
 embedded/tests/mutants/run.sh               # mutation check (config mutants need an SDK)
 ```
 
-`test` runs `test_board`, `test_net`, and `tests/test_smoke.sh`, which starts
+`test` runs `test_board`, `test_ws2812`, `test_net`, and `tests/test_smoke.sh`, which starts
 `host_server` (the engine and the board provider over real loopback TCP) and the
 POSIX synthetic server, and runs `tools/smoke9p.sh` against both. That is a
 socket test of the same engine code the device runs; it is not lwIP and not a
@@ -343,7 +408,11 @@ requires it.
 
 `tools/flash.sh` never builds and never calls `idf.py`. Given the manifest,
 the token, the by-id port and the expected USB serial, it checks the token,
-the exact key set, every image's size and SHA-256, the esptool version, that
+the exact key set, that the manifest lists **exactly the three pairs**
+`0x0 bootloader.bin`, `0x8000 partition-table.bin` and `0x10000 app.bin`, each once
+(offsets compared as text: `0X8000`, `0x08000`, a swapped address, a file at two
+addresses, a pair listed twice, a missing or a fourth pair are all refused, and
+the command always uses ascending addresses), every image's size and SHA-256, the esptool version, that
 the port is a by-id symlink whose name contains the serial, that it resolves to
 a character device and that no other process holds it, then prints the exact
 commands. Default is a dry run that does not touch the port. `--execute` runs
@@ -394,6 +463,17 @@ Nothing below has been measured. The firmware only provides the probes.
 * Ownership of the numbers: they come from a diag build, which adds log
   traffic itself. Report the build and the log level with every figure.
 
+## 9b. Continuous integration
+
+`.github/workflows/ci.yml` runs, besides the core jobs, `embedded` (gcc and
+clang, ASan+UBSan, `make -C embedded test` and `tools/test_tools.sh`),
+`embedded32` (32-bit) and `embedded-mutants` (`tests/mutants/run.sh`; the
+`config` mutants need an SDK and are skipped there, a survivor or a patch that no
+longer applies still fails the job). **What CI does not cover:** the ESP-IDF
+firmware build, `test_config.sh`, lwIP, the RMT peripheral and the device. A
+green CI says the portable code and the host tools pass; it says nothing about
+the image.
+
 ## 10. Hardware validation still required
 
 None of these has been done. Each needs 00i's authorization for the physical
@@ -423,6 +503,12 @@ toggle DTR/RTS into the ROM bootloader (`default_reset`), may load a stub
 into RAM, and reset the chip afterwards (`hard_reset`), which can run the
 image that is currently in flash. 00i must authorize the opening of the
 port, the bootloader transition and the resets explicitly, for each step.
+
+The onboard LED adds a physical check to gate 3: with 00i watching, one `echo 1 >
+gpio/led` (through a mount or the loopback client) lights the LED at the cap
+value, `echo 0` darkens it, `led_applied` follows the command and `led` stays
+`?`. Colour order, the pin and the timing are confirmed by eye there, not by
+the software.
 
 Release gates, each separate and written by 00i: (1) identification only;
 (2) flash of one named manifest token; (3) monitor and resets; (4) connection
