@@ -40,3 +40,36 @@ jobs:
             arm-none-eabi-size /tmp/$cpu-e9p_codec.o /tmp/$cpu-e9p_core.o
           done
           grep e9p_session_handle /tmp/*.su || true
+
+  # Host coverage of embedded/ (M003-C): the connection engine, the board
+  # provider, the WS2812 policy, the loopback smoke test, and the freeze/flash
+  # tool tests. No ESP-IDF, no hardware, no serial: those are not covered here
+  # and a green run says nothing about the firmware image or the device.
+  embedded:
+    name: embedded host tests (${{ matrix.cc }}, sanitizers)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C embedded CC=${{ matrix.cc }} SAN=1 test
+      - run: embedded/esp32/tools/test_tools.sh
+
+  embedded32:
+    name: embedded host tests (32-bit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: make -C embedded CC=gcc CFLAGS="-O2 -g -m32" test
+
+  embedded-mutants:
+    name: embedded mutation check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The `config` mutants need an ESP-IDF and are skipped here; the runner
+      # still fails on any survivor or any patch that no longer applies.
+      - run: embedded/tests/mutants/run.sh
