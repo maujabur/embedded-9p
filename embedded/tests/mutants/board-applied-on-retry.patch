@@ -2,9 +2,9 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -254,7 +254,7 @@
-                 b->app_led = b->req_led;
-                 applied_now = 1;
+@@ -278,7 +278,7 @@
+                 b->inflight = 1;
+                 b->inflight_val = b->req_led;
              } else if (rc == E9P_BOARD_APPLY_RETRY) {
 -                b->apply_retries++; /* stays pending; not an error */
 +                b->apply_retries++; b->app_led = b->req_led;

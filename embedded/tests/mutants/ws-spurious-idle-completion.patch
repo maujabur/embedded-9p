@@ -1,0 +1,15 @@
+# mutant: a spurious completion while idle is not caught before the next submit
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -106,10 +106,6 @@
+     /* The buffer is written only here, with nothing in flight. */
+     e9p_ws2812_frame(&w->cfg, on, w->frame);
+     w->seen = w->hw.completions(w->hw.ctx);
+-    if (w->seen != w->submitted) {
+-        isolate(w, E9P_WS_EV_ISOLATED_COUNT, w->seen);
+-        return E9P_BOARD_APPLY_REFUSED; /* nothing was sent */
+-    }
+     if (w->hw.submit(w->hw.ctx, w->cfg.gpio, w->frame, sizeof w->frame) != 0) {
+         /* Not submitted, or unknown: the hardware may still hold the buffer.
+          * Isolate; never write the buffer or submit again. */

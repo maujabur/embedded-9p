@@ -2,7 +2,7 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -146,7 +146,7 @@
+@@ -150,7 +150,7 @@
          return slice(tmp, len, off, buf, count);
      }
      case N_LED: /* CONFIRMED, never the command or the application */

@@ -2,12 +2,12 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -256,7 +256,7 @@
+@@ -280,7 +280,7 @@
              } else if (rc == E9P_BOARD_APPLY_RETRY) {
                  b->apply_retries++; /* stays pending; not an error */
              } else {
 -                b->apply_pending = 0; /* not retried silently */
 +                b->apply_pending = 1;
                  b->apply_refused++;
-                 if (rc == E9P_BOARD_APPLY_FAILED)
-                     b->app_led = -1; /* the output may be in any state */
+                 if (rc != E9P_BOARD_APPLY_REFUSED)
+                     b->app_led = -1; /* failed, or PENDING without a way to

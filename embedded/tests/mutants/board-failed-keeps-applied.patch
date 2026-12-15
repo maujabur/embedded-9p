@@ -1,13 +1,14 @@
-# mutant: a failed application leaves the applied layer as it was
+# mutant: a failed in-flight application leaves the applied layer as it was
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -259,7 +259,7 @@
-                 b->apply_pending = 0; /* not retried silently */
-                 b->apply_refused++;
-                 if (rc == E9P_BOARD_APPLY_FAILED)
--                    b->app_led = -1; /* the output may be in any state */
-+                    (void)0; /* the output may be in any state */
-             }
+@@ -259,8 +259,7 @@
+             applied_now = 1;
+         } else if (rc != E9P_BOARD_APPLY_PENDING) {
+             b->inflight = 0;          /* failed or timed out */
+-            b->apply_refused++;
+-            b->app_led = -1;          /* the output may be in any state */
++            b->apply_refused++;          /* the output may be in any state */
          }
      }
+     /* 2. Start the newest request, never while another is in flight. */

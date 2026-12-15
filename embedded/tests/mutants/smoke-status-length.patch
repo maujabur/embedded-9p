@@ -2,7 +2,7 @@
 # test: smoke
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -187,7 +187,7 @@
+@@ -191,7 +191,7 @@
      const e9p_board *b = ctx;
      switch (n->app_id) {
      case N_VERSION: return b->version_len;

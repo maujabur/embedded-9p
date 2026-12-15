@@ -1,0 +1,13 @@
+# mutant: the encoder is not released when enabling the channel fails
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -102,8 +102,6 @@
+     }
+     if (rmt_tx_register_event_callbacks(g_chan, &cbs, NULL) != ESP_OK ||
+         rmt_enable(g_chan) != ESP_OK) {
+-        rmt_del_encoder(g_enc);
+-        g_enc = NULL;
+         rmt_del_channel(g_chan);
+         g_chan = NULL;
+         return -1;

@@ -1,0 +1,13 @@
+# mutant: the timeout uses > instead of >=
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -144,7 +144,7 @@
+         return E9P_BOARD_APPLY_FAILED;
+     }
+     t = now(w);
+-    if (t >= w->t_submit && t - w->t_submit >= w->cfg.tx_timeout_ms) {
++    if (t >= w->t_submit && t - w->t_submit > w->cfg.tx_timeout_ms) {
+         isolate(w, E9P_WS_EV_ISOLATED_TIMEOUT, (uint32_t)(t - w->t_submit));
+         return E9P_BOARD_APPLY_FAILED;
+     }

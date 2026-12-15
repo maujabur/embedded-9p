@@ -1,0 +1,15 @@
+# mutant: the payload handed to the driver is a stack copy (dangling after return)
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -131,7 +131,9 @@
+     tc.loop_count = 0;
+     tc.flags.eot_level = 0;         /* line idles low: the WS2812 reset */
+     tc.flags.queue_nonblocking = 1; /* never wait inside rmt_transmit   */
+-    e = rmt_transmit(g_chan, g_enc, bytes, n, &tc);
++    uint8_t copy[3];
++    memcpy(copy, bytes, n < 3 ? n : 3);
++    e = rmt_transmit(g_chan, g_enc, copy, n, &tc);
+     if (e != ESP_OK) {
+         ESP_LOGE(TAG, "rmt_transmit failed: %s", esp_err_to_name(e));
+         return -1;

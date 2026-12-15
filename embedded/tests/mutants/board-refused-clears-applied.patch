@@ -2,13 +2,13 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -258,8 +258,7 @@
+@@ -282,8 +282,7 @@
              } else {
                  b->apply_pending = 0; /* not retried silently */
                  b->apply_refused++;
--                if (rc == E9P_BOARD_APPLY_FAILED)
--                    b->app_led = -1; /* the output may be in any state */
-+                b->app_led = -1; /* the output may be in any state */
+-                if (rc != E9P_BOARD_APPLY_REFUSED)
+-                    b->app_led = -1; /* failed, or PENDING without a way to
++                b->app_led = -1; /* failed, or PENDING without a way to
+                                         learn the outcome: unknown */
              }
          }
-     }

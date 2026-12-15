@@ -1,0 +1,13 @@
+# mutant: the channel queue depth is 2 (more than one transaction may be held)
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -81,7 +81,7 @@
+     cc.clk_src = RMT_CLK_SRC_DEFAULT;
+     cc.resolution_hz = RES_HZ;
+     cc.mem_block_symbols = 48;   /* one block of the ESP32-S3: 24 bits fit */
+-    cc.trans_queue_depth = 1;    /* one transaction, ever, at a time       */
++    cc.trans_queue_depth = 2;
+     if (rmt_new_tx_channel(&cc, &g_chan) != ESP_OK) {
+         g_chan = NULL;
+         return -1;

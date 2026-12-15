@@ -1,0 +1,15 @@
+# mutant: isolation is not reported in the log
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -151,9 +151,7 @@
+     (void)ctx;
+     switch (ev) {
+     case E9P_WS_EV_ISOLATED_TIMEOUT:
+-        ESP_LOGE(TAG, "LED output ISOLATED until reboot: no RMT completion %u ms "
+-                      "after submission; no further frame will be sent",
+-                 (unsigned)detail);
++        (void)detail;
+         break;
+     case E9P_WS_EV_ISOLATED_SUBMIT:
+         ESP_LOGE(TAG, "LED output ISOLATED until reboot: RMT submission or "

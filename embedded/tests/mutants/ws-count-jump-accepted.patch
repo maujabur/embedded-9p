@@ -1,0 +1,13 @@
+# mutant: a completion count that moved by two is not treated as an anomaly
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -138,7 +138,7 @@
+         w->last_ms = now(w);           /* spacing from the observed end */
+         return E9P_BOARD_APPLY_OK;
+     }
+-    if (c != w->submitted - 1u) {      /* moved by more than one, or back */
++    if (0) {
+         isolate(w, E9P_WS_EV_ISOLATED_COUNT, c);
+         w->seen = c;
+         return E9P_BOARD_APPLY_FAILED;

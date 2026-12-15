@@ -1,0 +1,14 @@
+# mutant: the completion callback is not registered
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -100,8 +100,7 @@
+         g_chan = NULL;
+         return -1;
+     }
+-    if (rmt_tx_register_event_callbacks(g_chan, &cbs, NULL) != ESP_OK ||
+-        rmt_enable(g_chan) != ESP_OK) {
++    if (rmt_enable(g_chan) != ESP_OK) {
+         rmt_del_encoder(g_enc);
+         g_enc = NULL;
+         rmt_del_channel(g_chan);

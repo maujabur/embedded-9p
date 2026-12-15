@@ -8,6 +8,6 @@
       * datasheet revisions say 280 us): never allow less than 1 ms. */
 -    if (w->cfg.min_interval_ms < 1)
 -        w->cfg.min_interval_ms = 1;
+     if (w->cfg.tx_timeout_ms < 1)
+         w->cfg.tx_timeout_ms = 1;
      w->hw = *hw;
-     w->now_ms = now_ms;
-     w->now_ctx = now_ctx;

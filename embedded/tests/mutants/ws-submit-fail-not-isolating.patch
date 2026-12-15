@@ -1,0 +1,12 @@
+# mutant: a submission failure returns to service
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -113,7 +113,6 @@
+     if (w->hw.submit(w->hw.ctx, w->cfg.gpio, w->frame, sizeof w->frame) != 0) {
+         /* Not submitted, or unknown: the hardware may still hold the buffer.
+          * Isolate; never write the buffer or submit again. */
+-        isolate(w, E9P_WS_EV_ISOLATED_SUBMIT, 0);
+         return E9P_BOARD_APPLY_FAILED;
+     }
+     w->submitted++;

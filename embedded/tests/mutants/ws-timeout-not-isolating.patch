@@ -1,0 +1,13 @@
+# mutant: a timeout returns the output to service instead of isolating it
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -145,7 +145,7 @@
+     }
+     t = now(w);
+     if (t >= w->t_submit && t - w->t_submit >= w->cfg.tx_timeout_ms) {
+-        isolate(w, E9P_WS_EV_ISOLATED_TIMEOUT, (uint32_t)(t - w->t_submit));
++        w->state = E9P_WS_IDLE;
+         return E9P_BOARD_APPLY_FAILED;
+     }
+     return E9P_BOARD_APPLY_PENDING;

@@ -2,7 +2,7 @@
 # test: smoke
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -231,7 +231,6 @@
+@@ -235,7 +235,6 @@
      put_free_dec(&o, info->max_fids);
      put_s(&o, "\nsdk=");
      put_clean(&o, info->sdk_version);

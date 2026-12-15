@@ -1,0 +1,13 @@
+# mutant: the interval is measured from submission, not from the observed completion
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -135,7 +135,7 @@
+         w->state = E9P_WS_IDLE;
+         w->frames_sent++;
+         w->have_last = 1;
+-        w->last_ms = now(w);           /* spacing from the observed end */
++        w->last_ms = w->t_submit;
+         return E9P_BOARD_APPLY_OK;
+     }
+     if (c != w->submitted - 1u) {      /* moved by more than one, or back */

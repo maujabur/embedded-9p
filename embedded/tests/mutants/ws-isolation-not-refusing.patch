@@ -1,0 +1,13 @@
+# mutant: an isolated output still accepts a new frame
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -91,8 +91,6 @@
+     e9p_ws2812 *w = ctx;
+     uint64_t t;
+     /* Interlocks first, before the output is touched. */
+-    if (w->state == E9P_WS_ISOLATED)
+-        return E9P_BOARD_APPLY_REFUSED;
+     if (w->state == E9P_WS_PENDING)
+         return E9P_BOARD_APPLY_RETRY; /* the board never asks; defensive */
+     if (!e9p_ws2812_pin_allowed(w->cfg.gpio))

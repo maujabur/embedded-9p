@@ -1,0 +1,13 @@
+# mutant: the adapter waits with rmt_tx_wait_all_done after submitting
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -132,6 +132,8 @@
+     tc.flags.eot_level = 0;         /* line idles low: the WS2812 reset */
+     tc.flags.queue_nonblocking = 1; /* never wait inside rmt_transmit   */
+     e = rmt_transmit(g_chan, g_enc, bytes, n, &tc);
++    if (e == ESP_OK)
++        e = rmt_tx_wait_all_done(g_chan, CONFIG_E9P_LED_TX_TIMEOUT_MS);
+     if (e != ESP_OK) {
+         ESP_LOGE(TAG, "rmt_transmit failed: %s", esp_err_to_name(e));
+         return -1;

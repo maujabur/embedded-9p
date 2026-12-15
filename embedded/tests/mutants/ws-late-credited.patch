@@ -1,0 +1,12 @@
+# mutant: a late completion after isolation returns the output to service
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -159,6 +159,7 @@
+         if (c != w->seen) {            /* a completion after we gave up */
+             w->late_completions += c - w->seen;
+             w->seen = c;
++            w->state = E9P_WS_IDLE;
+             if (w->on_event)
+                 w->on_event(w->event_ctx, E9P_WS_EV_LATE_COMPLETION, c);
+         }

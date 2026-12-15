@@ -1,0 +1,13 @@
+# mutant: PENDING is accepted from a port that cannot report the outcome
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -273,7 +273,7 @@
+                 b->apply_pending = 0;
+                 b->app_led = b->req_led;
+                 applied_now = 1;
+-            } else if (rc == E9P_BOARD_APPLY_PENDING && b->port.apply_poll) {
++            } else if (rc == E9P_BOARD_APPLY_PENDING) {
+                 b->apply_pending = 0;
+                 b->inflight = 1;
+                 b->inflight_val = b->req_led;

@@ -2,7 +2,7 @@
 # test: board
 --- a/embedded/board/e9p_board.c
 +++ b/embedded/board/e9p_board.c
-@@ -171,7 +171,7 @@
+@@ -175,7 +175,7 @@
      (void)off; /* instantaneous state: the offset carries no meaning */
      if (n->app_id != N_LED)
          return -E9P_E_NOSYS;

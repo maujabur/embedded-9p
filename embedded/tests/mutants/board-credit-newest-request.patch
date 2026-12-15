@@ -1,0 +1,13 @@
+# mutant: a completion is credited to the newest request instead of the one in flight
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -255,7 +255,7 @@
+                                     : E9P_BOARD_APPLY_FAILED;
+         if (rc == E9P_BOARD_APPLY_OK) {
+             b->inflight = 0;
+-            b->app_led = b->inflight_val;
++            b->app_led = b->req_led;
+             applied_now = 1;
+         } else if (rc != E9P_BOARD_APPLY_PENDING) {
+             b->inflight = 0;          /* failed or timed out */

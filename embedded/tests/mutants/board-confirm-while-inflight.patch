@@ -1,0 +1,13 @@
+# mutant: a confirmation is read while an application is in flight
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -294,7 +294,7 @@
+     /* Confirmation comes from an independent path, is never read in the poll
+      * that completed an application, nor while one is in flight (the output
+      * is changing), so a stale value cannot pass for the new command. */
+-    if (applied_now || b->inflight)
++    if (applied_now)
+         b->conf_led = -1;
+     else
+         b->conf_led = (int8_t)(b->port.confirm_led

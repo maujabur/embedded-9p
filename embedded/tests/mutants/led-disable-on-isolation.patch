@@ -1,0 +1,12 @@
+# mutant: the channel is disabled on isolation (the driver may still own the buffer)
+# test: board
+--- a/embedded/esp32/components/e9p_led/e9p_led.c
++++ b/embedded/esp32/components/e9p_led/e9p_led.c
+@@ -151,6 +151,7 @@
+     (void)ctx;
+     switch (ev) {
+     case E9P_WS_EV_ISOLATED_TIMEOUT:
++        if (g_chan) rmt_disable(g_chan);
+         ESP_LOGE(TAG, "LED output ISOLATED until reboot: no RMT completion %u ms "
+                       "after submission; no further frame will be sent",
+                  (unsigned)detail);

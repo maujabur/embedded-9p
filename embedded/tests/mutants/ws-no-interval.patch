@@ -2,14 +2,14 @@
 # test: board
 --- a/embedded/board/e9p_ws2812.c
 +++ b/embedded/board/e9p_ws2812.c
-@@ -80,9 +80,7 @@
+@@ -100,9 +100,7 @@
      if (w->cfg.cap == 0 && on)
          return E9P_BOARD_APPLY_REFUSED; /* a lit command that cannot light */
-     now = w->now_ms(w->now_ctx);
--    if (w->have_last && now >= w->last_ms &&
--        now - w->last_ms < w->cfg.min_interval_ms)
+     t = now(w);
+-    if (w->have_last && t >= w->last_ms &&
+-        t - w->last_ms < w->cfg.min_interval_ms)
 -        return E9P_BOARD_APPLY_RETRY;
-+    (void)now;
-     e9p_ws2812_frame(&w->cfg, on, frame);
-     if (w->hw.transmit(w->hw.ctx, w->cfg.gpio, frame, sizeof frame) != 0) {
-         w->frames_failed++;
++    (void)t;
+     /* The buffer is written only here, with nothing in flight. */
+     e9p_ws2812_frame(&w->cfg, on, w->frame);
+     w->seen = w->hw.completions(w->hw.ctx);

@@ -1,0 +1,13 @@
+# mutant: a new application starts while one is in flight
+# test: board
+--- a/embedded/board/e9p_board.c
++++ b/embedded/board/e9p_board.c
+@@ -264,7 +264,7 @@
+         }
+     }
+     /* 2. Start the newest request, never while another is in flight. */
+-    if (!b->inflight && b->apply_pending) {
++    if (b->apply_pending) {
+         if (!b->port.apply_led) {
+             b->apply_pending = 0; /* no output: the request stays unapplied */
+         } else {

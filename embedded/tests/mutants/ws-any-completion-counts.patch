@@ -1,0 +1,13 @@
+# mutant: any completion count change finishes the transmission (no sequence check)
+# test: board
+--- a/embedded/board/e9p_ws2812.c
++++ b/embedded/board/e9p_ws2812.c
+@@ -130,7 +130,7 @@
+     if (w->state != E9P_WS_PENDING)
+         return E9P_BOARD_APPLY_FAILED; /* nothing of ours in flight */
+     c = w->hw.completions(w->hw.ctx);
+-    if (c == w->submitted) {           /* exactly transmission #submitted */
++    if (c != w->seen) {
+         w->seen = c;
+         w->state = E9P_WS_IDLE;
+         w->frames_sent++;
