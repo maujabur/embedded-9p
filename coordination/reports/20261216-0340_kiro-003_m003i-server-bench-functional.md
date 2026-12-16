@@ -106,3 +106,13 @@ No code, configuration source or documentation changed. CI for this report's com
 ## Next action
 
 Record 00i's optical observation; then wait for 005. A Linux v9fs mount of the board, the 5640 exposure decision and credential rotation need their own releases.
+
+## Addendum: optical observation by 00i (2026-12-16, after the cycle)
+
+00i, at the bench, reported in chat that the onboard LED stayed lit for a period during the 03:39:41 UTC cycle. This is the owner's visual report, not a measurement.
+
+- It supports physical emission through GPIO21 with the frozen configuration, on the server bench, for the ON command.
+- The report did not state the colour or the brightness, and did not explicitly confirm that the LED went dark after the OFF command. "Lit for a period" implies it ended, but I record the darkness as not separately confirmed, as in the Book4 report.
+- Equal white channels cannot distinguish GRB from RGB order. `gpio/led` stays `?` by design.
+
+Section 7 row "Light emission, pin, colour order": light emission through the pin observed by 00i; colour order and explicit final darkness not established.
