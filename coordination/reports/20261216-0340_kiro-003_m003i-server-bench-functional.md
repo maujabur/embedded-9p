@@ -3,7 +3,7 @@
 - Author: Primo 003 (Kiro CLI). Mission: M003-I (dispatch in chat, with the steering complement and 00i's authorizations of the alternative image and its flash). Branch `mission/m003a`, report only. Nothing integrated to `main`.
 - Implementation `2967dd1a48c566282bc28f83dbf0441c6179eb75`, **unchanged**. Firmware `m003d-0`, ESP-IDF 5.5.6. Device ESP32-S3 v0.2, USB serial `68:EE:8F:DA:A8:58`.
 - Execution: 2026-12-16 about 03:23 to 03:40 UTC (host clock).
-- **Result: functional validation passed on the server bench**, over a different Wi-Fi network than the first image used. The optical observation of the LED is recorded as reported by 00i (see section 6).
+- **Result: functional validation passed on the server bench**, over a different Wi-Fi network than the first image used, including optical confirmation by 00i of two on/off cycles and the final dark state (see the final addendum). Mission closed.
 - No credential, network name, address or raw capture is in this report. Addresses are described, not quoted.
 
 ## 1. First image (guest network): booted, reachable by no one on the server side
@@ -116,3 +116,24 @@ Record 00i's optical observation; then wait for 005. A Linux v9fs mount of the b
 - Equal white channels cannot distinguish GRB from RGB order. `gpio/led` stays `?` by design.
 
 Section 7 row "Light emission, pin, colour order": light emission through the pin observed by 00i; colour order and explicit final darkness not established.
+
+## Final addendum: closing optical cycle (2026-12-16 03:45 UTC)
+
+Requested by coordination: LED on for five seconds, off for five seconds, repeated once, left off, with 00i warned beforehand. 00i confirmed readiness, then ran at the bench. I used a private copy of the audit client (`~/.e9p-bench/m003i-cycle.py`, derived from `m003d-led.py` SHA `c45d6537…`, not in the repository) that sends four writes with five-second waits, re-reads the state after each wait and tries to send OFF if anything fails after an ON. Its logic was tested first against the loopback host server, which has no pending state, so the `P` path ran only on the board. The script required the board to start at requested 0, applied 0, `out=U`, `wr_ok=2`, no errors.
+
+Observed from the board (UTC, one connection, exit code 0):
+
+| Time | Command | Requested / applied right after | Output | After five seconds |
+|---|---|---|---|---|
+| 03:45:43.1 | ON | 1 / 0, then 1 / 1 about 55 ms later | `P` then `U` | 1 / 1 |
+| 03:45:48.2 | OFF | 0 / 1, then 0 / 0 about 55 ms later | `P` then `U` | 0 / 0 |
+| 03:45:53.3 | ON | 1 / 0, then 1 / 1 about 55 ms later | `P` then `U` | 1 / 1 |
+| 03:45:58.4 | OFF | 0 / 1, then 0 / 0 about 55 ms later | `P` then `U` | final state 0 / 0 |
+
+`wr_ok` went from 2 to 6, `wr_bad` and `ap_rej` stayed 0, `led_cnf` and `gpio/led` stayed `?`, and the output was never isolated. The separate reads of `gpio/led_requested` and `gpio/led_applied` agreed with the status in every step. No error or warning line was checked on the serial after this cycle, because the capture was closed before it; the 9P replies are the evidence here.
+
+**Optical confirmation by 00i (chat, at the bench):** the LED lit and went dark twice, each state lasting about five seconds, and it stayed dark at the end. This confirms physical emission through the pin, the timing and the final dark state. This is the owner's visual report. Colour order was not a requirement of the mission and was not investigated. The board remained powered and serving plain 9P on the alternative network (section 8 still applies).
+
+Evidence: `~/.e9p-bench/m003i.qs1v9iad/cycle2.log` (private; it holds the board's private address).
+
+**Mission M003-I: closed.** Separate releases are still needed for a Linux v9fs mount of this board, tests of Wi-Fi loss and return, watchdog, soak and B02, the decision about the exposure of port 5640 on the alternative network, and credential rotation and disposal.
